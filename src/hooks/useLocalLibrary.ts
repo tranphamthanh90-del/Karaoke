@@ -64,6 +64,10 @@ export function useLocalLibrary() {
     });
   }, []);
 
+  const clearFavorites = useCallback(() => {
+    setFavorites([]);
+  }, []);
+
   const clearHistory = useCallback(() => {
     setHistory([]);
   }, []);
@@ -74,6 +78,7 @@ export function useLocalLibrary() {
     isFavorite,
     toggleFavorite,
     recordHistory,
+    clearFavorites,
     clearHistory,
   };
 }

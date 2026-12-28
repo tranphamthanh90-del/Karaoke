@@ -8,6 +8,7 @@ import {
   Mic,
   MicOff,
   Search,
+  Settings,
   Smartphone,
   Trash2,
   X,
@@ -29,6 +30,29 @@ import { YouTubeStage, type YouTubeStageHandle } from './components/YouTubeStage
 import { SongRow } from './components/SongRow';
 import { RemotePairingModal } from './components/RemotePairingModal';
 import { MobileRemoteView } from './components/MobileRemoteView';
+import {
+  APP_VERSION,
+  DEFAULT_APP_SETTINGS,
+  SettingsModal,
+  type AppSettings,
+} from './components/SettingsModal';
+
+const SETTINGS_STORAGE_KEY = 'karaoke_youtube_settings_v1';
+
+function loadSavedSettings(): AppSettings {
+  try {
+    const raw = localStorage.getItem(SETTINGS_STORAGE_KEY);
+    if (!raw) return DEFAULT_APP_SETTINGS;
+    const parsed = JSON.parse(raw) as Partial<AppSettings>;
+    return {
+      authorName: parsed.authorName?.trim() || DEFAULT_APP_SETTINGS.authorName,
+      autoKaraoke: parsed.autoKaraoke ?? DEFAULT_APP_SETTINGS.autoKaraoke,
+      autoNext: parsed.autoNext ?? DEFAULT_APP_SETTINGS.autoNext,
+    };
+  } catch {
+    return DEFAULT_APP_SETTINGS;
+  }
+}
 
 type ConsoleTab = 'search' | 'queue' | 'favorites' | 'history';
 
@@ -71,13 +95,25 @@ function KaraokeStudioPlayer() {
   const [roomCode, setRoomCode] = useState<string>(() => getOrCreatePlayerRoomCode());
   const [activeTab, setActiveTab] = useState<ConsoleTab>('search');
   const [activeCategoryId, setActiveCategoryId] = useState<string>(KARAOKE_CATEGORIES[0].id);
+  const [settings, setSettings] = useState<AppSettings>(() => loadSavedSettings());
   const [query, setQuery] = useState('');
-  const [autoKaraoke, setAutoKaraoke] = useState(true);
   const [results, setResults] = useState<KaraokeSong[]>([]);
   const [searching, setSearching] = useState(false);
   const [searchError, setSearchError] = useState<string | null>(null);
   const [remoteModalOpen, setRemoteModalOpen] = useState(false);
+  const [settingsModalOpen, setSettingsModalOpen] = useState(false);
   const [toast, setToast] = useState<{ message: string; id: number } | null>(null);
+
+  const autoKaraoke = settings.autoKaraoke;
+
+  const updateSettings = useCallback((next: AppSettings) => {
+    setSettings(next);
+    try {
+      localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(next));
+    } catch {
+      // Ignore storage errors
+    }
+  }, []);
 
   const stageRef = useRef<YouTubeStageHandle | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
@@ -146,6 +182,7 @@ function KaraokeStudioPlayer() {
     isFavorite,
     toggleFavorite,
     recordHistory,
+    clearFavorites,
     clearHistory,
   } = useLocalLibrary();
 
@@ -329,14 +366,16 @@ function KaraokeStudioPlayer() {
               currentSong={currentSong}
               nextSong={upcomingSong}
               queueCount={queue.length}
-              onSongEnded={nextSong}
+              onSongEnded={() => {
+                if (settings.autoNext) nextSong();
+              }}
               onNextSong={nextSong}
               onPlaybackSync={syncPlayback}
               onOpenRemote={() => setRemoteModalOpen(true)}
               onPickQuickSong={handlePickQuickSong}
             />
 
-            {/* Compact Up-Next Summary Row below Stage */}
+            {/* Compact Up-Next Summary & Settings Strip below Stage */}
             <div className="px-4 py-3.5 rounded-2xl bg-[#11141C] border border-white/[0.07] flex flex-wrap items-center justify-between gap-3">
               <div className="min-w-0 flex items-center gap-3 text-sm">
                 <span className="text-zinc-400 shrink-0">Kế tiếp:</span>
@@ -352,7 +391,7 @@ function KaraokeStudioPlayer() {
                 )}
               </div>
 
-              <div className="flex items-center gap-4 text-xs text-zinc-400 shrink-0">
+              <div className="flex items-center gap-3 text-xs text-zinc-400 shrink-0">
                 <span className="font-mono tabular-nums">
                   Phòng <strong className="text-amber-400">{roomCode}</strong>
                 </span>
@@ -360,14 +399,19 @@ function KaraokeStudioPlayer() {
                   ·
                 </span>
                 <span className="tabular-nums">
-                  {queue.length} bài đang chờ
+                  {queue.length} bài chờ
                 </span>
                 <span aria-hidden="true" className="text-zinc-700">
                   ·
                 </span>
-                <span className="tabular-nums">
-                  {connectedRemotes} điện thoại kết nối
-                </span>
+                <button
+                  type="button"
+                  onClick={() => setSettingsModalOpen(true)}
+                  className="min-h-[34px] px-2.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.11] text-zinc-200 font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                >
+                  <Settings className="w-3.5 h-3.5 text-amber-400" />
+                  <span>Cài đặt</span>
+                </button>
               </div>
             </div>
           </div>
@@ -441,7 +485,9 @@ function KaraokeStudioPlayer() {
                   <input
                     type="checkbox"
                     checked={autoKaraoke}
-                    onChange={(e) => setAutoKaraoke(e.target.checked)}
+                    onChange={(e) =>
+                      updateSettings({ ...settings, autoKaraoke: e.target.checked })
+                    }
                     className="accent-amber-500 w-3.5 h-3.5 rounded"
                   />
                   <span>Tự thêm chữ &quot;karaoke&quot;</span>
@@ -726,6 +772,23 @@ function KaraokeStudioPlayer() {
         </div>
       </main>
 
+      {/* Quiet Author & Version Footer */}
+      <footer className="border-t border-white/[0.06] py-3 px-4 sm:px-6">
+        <div className="max-w-[1440px] mx-auto flex flex-wrap items-center justify-between gap-2 text-xs text-zinc-500">
+          <span>
+            Karaoke YouTube Studio · Phiên bản {APP_VERSION} · Tác giả:{' '}
+            <span className="text-zinc-300 font-medium">{settings.authorName}</span>
+          </span>
+          <button
+            type="button"
+            onClick={() => setSettingsModalOpen(true)}
+            className="text-zinc-400 hover:text-amber-400 transition-colors"
+          >
+            Cài đặt ứng dụng
+          </button>
+        </div>
+      </footer>
+
       {/* Remote Pairing Modal */}
       <RemotePairingModal
         isOpen={remoteModalOpen}
@@ -734,6 +797,27 @@ function KaraokeStudioPlayer() {
         connectionStatus={connectionStatus}
         onClose={() => setRemoteModalOpen(false)}
         onRegenerateRoom={handleRegenerateRoom}
+      />
+
+      {/* App Settings Modal */}
+      <SettingsModal
+        isOpen={settingsModalOpen}
+        settings={settings}
+        favoritesCount={favorites.length}
+        historyCount={history.length}
+        onSave={(next) => {
+          updateSettings(next);
+          pushToast(`Đã lưu cài đặt (v${APP_VERSION})`);
+        }}
+        onClearFavorites={() => {
+          clearFavorites();
+          pushToast('Đã xóa toàn bộ bài yêu thích');
+        }}
+        onClearHistory={() => {
+          clearHistory();
+          pushToast('Đã xóa lịch sử hát');
+        }}
+        onClose={() => setSettingsModalOpen(false)}
       />
 
       {/* Quiet Toast Feedback */}

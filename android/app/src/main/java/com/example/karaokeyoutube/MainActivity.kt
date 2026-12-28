@@ -6,7 +6,10 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.ActivityInfo
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Color
+import android.graphics.Outline
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
@@ -14,24 +17,33 @@ import android.os.Bundle
 import android.speech.RecognizerIntent
 import android.text.Html
 import android.text.TextUtils
+import android.util.LruCache
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.view.ViewOutlineProvider
 import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
+import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.BaseAdapter
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ListView
+import android.widget.RadioButton
+import android.widget.RadioGroup
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
@@ -62,12 +74,22 @@ import java.util.regex.Pattern
 
 class MainActivity : AppCompatActivity() {
 
-    // Tùy chọn: Dán YouTube Data API v3 Key vào đây nếu muốn dùng API chính thức.
-    // Nếu để mặc định, ứng dụng vẫn tự tìm kiếm bài hát Karaoke YouTube trực tiếp và hỗ trợ dán link/Video ID.
-    private val youtubeApiKey = "DAN_YOUTUBE_API_KEY_CUA_BAN_VAO_DAY"
+    companion object {
+        private const val APP_VERSION = "1.1"
+        private const val DEFAULT_AUTHOR = "Trần Phạm Thành"
 
-    private val prefsName = "karaoke_youtube_prefs"
-    private val prefsFavKey = "favorites_json"
+        private const val PREFS_NAME = "karaoke_youtube_prefs"
+        private const val PREF_FAV_KEY = "favorites_json"
+        private const val PREF_AUTHOR_KEY = "app_author_name"
+        private const val PREF_PLAYER_MODE = "player_mode"
+        private const val PREF_AUTO_KARAOKE = "auto_karaoke_suffix"
+        private const val PREF_AUTO_NEXT = "auto_next_song"
+        private const val PREF_KEEP_SCREEN_ON = "keep_screen_on"
+        private const val PREF_YOUTUBE_API_KEY = "youtube_api_key"
+
+        private const val PLAYER_MODE_DIRECT = "direct"
+        private const val PLAYER_MODE_IFRAME = "iframe"
+    }
 
     data class KaraokeSong(
         val videoId: String,
@@ -77,11 +99,15 @@ class MainActivity : AppCompatActivity() {
         val isPriority: Boolean = false,
         val queueId: String = UUID.randomUUID().toString()
     ) {
+        val thumbnailUrl: String
+            get() = "https://i.ytimg.com/vi/$videoId/mqdefault.jpg"
+
         fun toJson(): JSONObject = JSONObject().apply {
             put("videoId", videoId)
             put("title", title)
             put("channel", channel)
             put("duration", duration)
+            put("thumbnail", thumbnailUrl)
             put("isPriority", isPriority)
             put("queueId", queueId)
         }
@@ -166,7 +192,7 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        fun searchKaraoke(rawQuery: String, apiKey: String): List<KaraokeSong> {
+        fun searchKaraoke(rawQuery: String, apiKey: String, autoKaraoke: Boolean): List<KaraokeSong> {
             val trimmed = rawQuery.trim()
             if (trimmed.isEmpty()) return emptyList()
 
@@ -175,10 +201,10 @@ class MainActivity : AppCompatActivity() {
                 return listOf(fetchOEmbed(directId))
             }
 
-            val finalQuery = if (trimmed.contains("karaoke", ignoreCase = true)) {
-                trimmed
-            } else {
+            val finalQuery = if (autoKaraoke && !trimmed.contains("karaoke", ignoreCase = true)) {
                 "$trimmed karaoke"
+            } else {
+                trimmed
             }
 
             val hasCustomKey = apiKey.isNotBlank() && apiKey != "DAN_YOUTUBE_API_KEY_CUA_BAN_VAO_DAY"
@@ -360,11 +386,26 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    // --- App Settings State ---
+    private var authorName: String = DEFAULT_AUTHOR
+    private var playerMode: String = PLAYER_MODE_DIRECT
+    private var autoKaraokeSuffix: Boolean = true
+    private var autoNextSong: Boolean = true
+    private var keepScreenOn: Boolean = true
+    private var youtubeApiKey: String = ""
+
+    // --- Runtime Player & Queue State ---
     private val stateLock = Any()
     private val executor: ExecutorService = Executors.newCachedThreadPool()
+    private val thumbnailExecutor: ExecutorService = Executors.newFixedThreadPool(4)
+    private lateinit var thumbnailCache: LruCache<String, Bitmap>
 
     private var currentSong: KaraokeSong? = null
     private var isPlaying = false
+    private var activeVideoLoadedInDirectMode = false
+    private var iframeHtmlLoaded = false
+    private var lastAutoEndedQueueId: String? = null
+
     private val queue = mutableListOf<KaraokeSong>()
     private val searchResults = mutableListOf<KaraokeSong>()
     private val favorites = mutableListOf<KaraokeSong>()
@@ -375,14 +416,15 @@ class MainActivity : AppCompatActivity() {
     @Volatile
     private var remoteServerRunning = false
 
+    // --- Views ---
     private lateinit var rootContainer: FrameLayout
     private lateinit var mainContentLayout: LinearLayout
     private lateinit var fullscreenContainer: FrameLayout
     private var customView: View? = null
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
 
+    private lateinit var authorSubtitleView: TextView
     private lateinit var playerWebView: WebView
-    private var playerHtmlLoaded = false
     private lateinit var nowPlayingTitleView: TextView
     private lateinit var nowPlayingSubView: TextView
     private lateinit var playPauseBtn: Button
@@ -410,15 +452,52 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
+        val maxMemKb = (Runtime.getRuntime().maxMemory() / 1024L).toInt()
+        val cacheKb = (maxMemKb / 10).coerceIn(4096, 24576)
+        thumbnailCache = object : LruCache<String, Bitmap>(cacheKb) {
+            override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount / 1024
+        }
+
+        loadSettings()
+        applyKeepScreenOnFlag()
         loadFavorites()
         buildUi()
         setupBackHandler()
         startWifiRemoteServer()
 
-        // Tải sẵn danh sách nhạc trẻ karaoke khi mở ứng dụng
         performSearch("nhạc trẻ karaoke beat chuẩn")
+    }
+
+    private fun loadSettings() {
+        val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+        authorName = prefs.getString(PREF_AUTHOR_KEY, DEFAULT_AUTHOR)?.trim()
+            .orEmpty().ifEmpty { DEFAULT_AUTHOR }
+        playerMode = prefs.getString(PREF_PLAYER_MODE, PLAYER_MODE_DIRECT) ?: PLAYER_MODE_DIRECT
+        autoKaraokeSuffix = prefs.getBoolean(PREF_AUTO_KARAOKE, true)
+        autoNextSong = prefs.getBoolean(PREF_AUTO_NEXT, true)
+        keepScreenOn = prefs.getBoolean(PREF_KEEP_SCREEN_ON, true)
+        youtubeApiKey = prefs.getString(PREF_YOUTUBE_API_KEY, "")?.trim().orEmpty()
+    }
+
+    private fun saveSettings() {
+        getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+            .edit()
+            .putString(PREF_AUTHOR_KEY, authorName)
+            .putString(PREF_PLAYER_MODE, playerMode)
+            .putBoolean(PREF_AUTO_KARAOKE, autoKaraokeSuffix)
+            .putBoolean(PREF_AUTO_NEXT, autoNextSong)
+            .putBoolean(PREF_KEEP_SCREEN_ON, keepScreenOn)
+            .putString(PREF_YOUTUBE_API_KEY, youtubeApiKey)
+            .apply()
+    }
+
+    private fun applyKeepScreenOnFlag() {
+        if (keepScreenOn) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
     }
 
     private fun dp(value: Int): Int {
@@ -443,20 +522,20 @@ class MainActivity : AppCompatActivity() {
         text: String,
         bgHex: String,
         textHex: String = "#F4F5F7",
-        horizontalPadDp: Int = 12
+        horizontalPadDp: Int = 11
     ): Button {
         return Button(this).apply {
             this.text = text
             isAllCaps = false
             setTextColor(Color.parseColor(textHex))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             typeface = Typeface.DEFAULT_BOLD
-            background = roundedBg(bgHex, 10)
-            minHeight = dp(38)
-            minimumHeight = dp(38)
+            background = roundedBg(bgHex, 9)
+            minHeight = dp(36)
+            minimumHeight = dp(36)
             minWidth = 0
             minimumWidth = 0
-            setPadding(dp(horizontalPadDp), dp(6), dp(horizontalPadDp), dp(6))
+            setPadding(dp(horizontalPadDp), dp(5), dp(horizontalPadDp), dp(5))
         }
     }
 
@@ -481,23 +560,50 @@ class MainActivity : AppCompatActivity() {
             insets
         }
 
-        // 1. Header Bar
+        // 1. Header Bar with Author & Version 1.1 + Settings + Remote Wi-Fi
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(14), dp(10), dp(14), dp(8))
         }
+
+        val brandBlock = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(8)
+            }
+        }
         val brandTitle = TextView(this).apply {
             text = "Karaoke YouTube"
             setTextColor(Color.parseColor("#F4F5F7"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
             typeface = Typeface.DEFAULT_BOLD
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
         }
-        val remoteBtn = makeActionButton("Remote Wi-Fi", "#F59E0B", "#0B0D12", 14).apply {
+        authorSubtitleView = TextView(this).apply {
+            text = "v$APP_VERSION · Tác giả: $authorName"
+            setTextColor(Color.parseColor("#9CA3AF"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        brandBlock.addView(brandTitle)
+        brandBlock.addView(authorSubtitleView)
+
+        val settingsBtn = makeActionButton("Cài đặt", "#1A202E", "#E5E7EB", 11).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { marginEnd = dp(6) }
+            setOnClickListener { showSettingsDialog() }
+        }
+        val remoteBtn = makeActionButton("Remote Wi-Fi", "#F59E0B", "#0B0D12", 12).apply {
             setOnClickListener { showRemoteInfoDialog() }
         }
-        topBar.addView(brandTitle)
+
+        topBar.addView(brandBlock)
+        topBar.addView(settingsBtn)
         topBar.addView(remoteBtn)
         mainContentLayout.addView(topBar)
 
@@ -510,11 +616,42 @@ class MainActivity : AppCompatActivity() {
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
             settings.mediaPlaybackRequiresUserGesture = false
+            settings.useWideViewPort = true
+            settings.loadWithOverviewMode = true
             settings.cacheMode = WebSettings.LOAD_DEFAULT
+            settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
             settings.userAgentString =
-                "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
+                "Mozilla/5.0 (Linux; Android 14; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
             addJavascriptInterface(PlayerJsBridge(), "AndroidBridge")
-            webViewClient = WebViewClient()
+            webViewClient = object : WebViewClient() {
+                override fun shouldOverrideUrlLoading(
+                    view: WebView?,
+                    request: WebResourceRequest?
+                ): Boolean {
+                    val uri = request?.url ?: return false
+                    val scheme = uri.scheme?.lowercase().orEmpty()
+                    if (scheme != "http" && scheme != "https") {
+                        // Block intent:// or vnd.youtube:// jumps out of app
+                        return true
+                    }
+                    val host = uri.host?.lowercase().orEmpty()
+                    val isAllowed = host.endsWith("youtube.com") ||
+                        host.endsWith("youtu.be") ||
+                        host.endsWith("google.com") ||
+                        host.endsWith("googlevideo.com") ||
+                        host.endsWith("ytimg.com") ||
+                        host == "com.example.karaokeyoutube"
+                    return !isAllowed
+                }
+
+                override fun onPageFinished(view: WebView?, url: String?) {
+                    super.onPageFinished(view, url)
+                    if (url != null && url.contains("youtube.com/watch")) {
+                        val activeQueueId = synchronized(stateLock) { currentSong?.queueId.orEmpty() }
+                        injectDirectYouTubeController(activeQueueId)
+                    }
+                }
+            }
             webChromeClient = object : WebChromeClient() {
                 override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
                     if (view == null) return
@@ -537,6 +674,8 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
+        CookieManager.getInstance().setAcceptCookie(true)
+        CookieManager.getInstance().setAcceptThirdPartyCookies(playerWebView, true)
         mainContentLayout.addView(playerWebView)
 
         // 3. Now Playing & Transport Controls
@@ -555,7 +694,7 @@ class MainActivity : AppCompatActivity() {
             ellipsize = TextUtils.TruncateAt.END
         }
         nowPlayingSubView = TextView(this).apply {
-            text = "Tìm tên bài hát, nói giọng nói hoặc dán link YouTube bên dưới"
+            text = "Chọn bài hát bên dưới hoặc tìm theo tên / giọng nói / link YouTube"
             setTextColor(Color.parseColor("#9CA3AF"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             maxLines = 1
@@ -569,13 +708,13 @@ class MainActivity : AppCompatActivity() {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(0, dp(8), 0, 0)
         }
-        playPauseBtn = makeActionButton("Phát / Dừng", "#F59E0B", "#0B0D12", 14).apply {
+        playPauseBtn = makeActionButton("Phát / Dừng", "#F59E0B", "#0B0D12", 13).apply {
             setOnClickListener { togglePlayback() }
         }
-        val replayBtn = makeActionButton("Hát lại", "#1E2433", "#E5E7EB", 12).apply {
+        val replayBtn = makeActionButton("Hát lại", "#1E2433", "#E5E7EB", 11).apply {
             setOnClickListener { replayCurrentSong() }
         }
-        nextBtn = makeActionButton("Qua bài (0)", "#1E2433", "#E5E7EB", 12).apply {
+        nextBtn = makeActionButton("Qua bài (0)", "#1E2433", "#E5E7EB", 11).apply {
             setOnClickListener { playNextFromQueue() }
         }
         val clearBtn = makeActionButton("Xóa chờ", "#2A1B22", "#FDA4AF", 10).apply {
@@ -675,7 +814,7 @@ class MainActivity : AppCompatActivity() {
         }
         mainContentLayout.addView(statusTextView)
 
-        // 7. Song ListView
+        // 7. Song ListView (with Thumbnail Images)
         songAdapter = SongListAdapter()
         songListView = ListView(this).apply {
             adapter = songAdapter
@@ -684,7 +823,7 @@ class MainActivity : AppCompatActivity() {
                 setSize(ViewGroup.LayoutParams.MATCH_PARENT, dp(1))
             }
             dividerHeight = dp(1)
-            setPadding(dp(8), 0, dp(8), dp(10))
+            setPadding(dp(8), 0, dp(8), dp(12))
             clipToPadding = false
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -762,9 +901,12 @@ class MainActivity : AppCompatActivity() {
         statusTextView.visibility = View.VISIBLE
         refreshUi()
 
+        val apiKeySnapshot = youtubeApiKey
+        val autoSuffixSnapshot = autoKaraokeSuffix
+
         executor.execute {
             val found = try {
-                YouTubeSearchHelper.searchKaraoke(q, youtubeApiKey)
+                YouTubeSearchHelper.searchKaraoke(q, apiKeySnapshot, autoSuffixSnapshot)
             } catch (_: Exception) {
                 emptyList()
             }
@@ -785,13 +927,15 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun playSongNow(song: KaraokeSong) {
+        val item = if (song.queueId.isBlank()) song.copy(queueId = UUID.randomUUID().toString()) else song
         synchronized(stateLock) {
-            queue.removeAll { it.queueId == song.queueId }
-            currentSong = song
+            queue.removeAll { it.queueId == item.queueId }
+            currentSong = item
             isPlaying = true
+            lastAutoEndedQueueId = null
         }
         runOnUiThread {
-            loadVideoInWebView(song.videoId)
+            loadVideoIntoPlayer(item.videoId, forceDirect = false)
             refreshUi()
         }
     }
@@ -806,6 +950,7 @@ class MainActivity : AppCompatActivity() {
             if (currentSong == null) {
                 currentSong = item
                 isPlaying = true
+                lastAutoEndedQueueId = null
                 shouldStartNow = true
             } else if (priority) {
                 var idx = 0
@@ -819,7 +964,7 @@ class MainActivity : AppCompatActivity() {
         }
         runOnUiThread {
             if (shouldStartNow) {
-                loadVideoInWebView(item.videoId)
+                loadVideoIntoPlayer(item.videoId, forceDirect = false)
                 Toast.makeText(this, "Đang phát: ${item.title}", Toast.LENGTH_SHORT).show()
             } else {
                 val msg = if (priority) "Đã ưu tiên: ${item.title}" else "Đã thêm hàng chờ: ${item.title}"
@@ -863,16 +1008,18 @@ class MainActivity : AppCompatActivity() {
                 val picked = queue.removeAt(0)
                 currentSong = picked
                 isPlaying = true
+                lastAutoEndedQueueId = null
                 picked
             } else {
                 currentSong = null
                 isPlaying = false
+                lastAutoEndedQueueId = null
                 null
             }
         }
         runOnUiThread {
             if (nextSong != null) {
-                loadVideoInWebView(nextSong.videoId)
+                loadVideoIntoPlayer(nextSong.videoId, forceDirect = false)
             } else {
                 playerWebView.evaluateJavascript("if (window.stopKaraoke) window.stopKaraoke();", null)
                 Toast.makeText(this, "Đã hết bài trong hàng chờ", Toast.LENGTH_SHORT).show()
@@ -893,29 +1040,122 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun loadVideoInWebView(videoId: String) {
+    /**
+     * Loads a YouTube video using either:
+     * 1) Direct Mobile YouTube player (m.youtube.com/watch?v=...) — completely eliminates Error 152-4 / 150 / 101.
+     * 2) Fixed IFrame Embed player (with valid app origin https://com.example.karaokeyoutube) + auto-fallback to Direct mode on Error 152/153/150/101.
+     */
+    private fun loadVideoIntoPlayer(videoId: String, forceDirect: Boolean) {
         val safeId = videoId.replace(Regex("[^A-Za-z0-9_-]"), "")
-        if (!playerHtmlLoaded) {
-            playerHtmlLoaded = true
-            val html = buildYouTubePlayerHtml(safeId)
-            playerWebView.loadDataWithBaseURL(
-                "https://www.youtube.com",
-                html,
-                "text/html",
-                "UTF-8",
-                null
-            )
+        if (safeId.isBlank()) return
+
+        val useDirect = forceDirect || playerMode == PLAYER_MODE_DIRECT
+        if (useDirect) {
+            activeVideoLoadedInDirectMode = true
+            iframeHtmlLoaded = false
+            playerWebView.loadUrl("https://m.youtube.com/watch?v=$safeId")
         } else {
-            playerWebView.evaluateJavascript("if (window.loadKaraokeVideo) window.loadKaraokeVideo('$safeId');", null)
+            activeVideoLoadedInDirectMode = false
+            if (!iframeHtmlLoaded) {
+                iframeHtmlLoaded = true
+                val html = buildYouTubeIframeHtml(safeId)
+                playerWebView.loadDataWithBaseURL(
+                    "https://com.example.karaokeyoutube",
+                    html,
+                    "text/html",
+                    "UTF-8",
+                    null
+                )
+            } else {
+                playerWebView.evaluateJavascript(
+                    "if (window.loadKaraokeVideo) window.loadKaraokeVideo('$safeId');",
+                    null
+                )
+            }
         }
     }
 
-    private fun buildYouTubePlayerHtml(initialVideoId: String): String {
+    private fun injectDirectYouTubeController(queueId: String) {
+        val safeQid = queueId.replace("'", "")
+        val script = """
+            (function() {
+              try {
+                if (!document.getElementById('karaoke-stage-css')) {
+                  var st = document.createElement('style');
+                  st.id = 'karaoke-stage-css';
+                  st.textContent =
+                    'html, body { background:#000 !important; overflow:hidden !important; margin:0 !important; padding:0 !important; } ' +
+                    '#player-container-id, .player-container, ytm-player { ' +
+                    '  position:fixed !important; top:0 !important; left:0 !important; right:0 !important; bottom:0 !important; ' +
+                    '  width:100vw !important; height:100vh !important; max-height:100vh !important; z-index:99999 !important; background:#000 !important; ' +
+                    '} ' +
+                    '.html5-video-player, video.html5-main-video { width:100% !important; height:100% !important; object-fit:contain !important; } ' +
+                    'ytm-mobile-topbar-renderer, .mobile-topbar-header, ytm-promoted-sparkles-web-renderer, ' +
+                    '.watch-below-the-player, ytm-single-column-watch-next-results-renderer > :not(#player-container-id) { display:none !important; }';
+                  document.head.appendChild(st);
+                }
+                window.__karaokeQid = '$safeQid';
+                window.__karaokeEndedSent = false;
+
+                window.toggleKaraoke = function() {
+                  var v = document.querySelector('video');
+                  if (!v) return;
+                  if (v.paused) { v.play().catch(function(){}); } else { v.pause(); }
+                };
+                window.replayKaraoke = function() {
+                  var v = document.querySelector('video');
+                  if (!v) return;
+                  v.currentTime = 0;
+                  v.play().catch(function(){});
+                };
+                window.stopKaraoke = function() {
+                  var v = document.querySelector('video');
+                  if (v) v.pause();
+                };
+
+                if (window.__karaokeWatcher) clearInterval(window.__karaokeWatcher);
+                var autoPlayAttempts = 0;
+                window.__karaokeWatcher = setInterval(function() {
+                  var skipBtn = document.querySelector('.ytp-skip-ad-button, .ytp-ad-skip-button, .ytp-ad-skip-button-modern');
+                  if (skipBtn) { try { skipBtn.click(); } catch(e) {} }
+
+                  var v = document.querySelector('video');
+                  if (!v) return;
+                  var isAd = !!document.querySelector('.ad-showing, .ad-interrupting');
+
+                  if (!v.dataset.karaokeHooked) {
+                    v.dataset.karaokeHooked = '1';
+                    v.addEventListener('play', function() { AndroidBridge.onStateChanged(true); });
+                    v.addEventListener('pause', function() { AndroidBridge.onStateChanged(false); });
+                    v.addEventListener('ended', function() {
+                      var adNow = !!document.querySelector('.ad-showing, .ad-interrupting');
+                      if (!adNow && !window.__karaokeEndedSent) {
+                        window.__karaokeEndedSent = true;
+                        AndroidBridge.onVideoEnded(window.__karaokeQid || '');
+                      }
+                    });
+                  }
+
+                  if (autoPlayAttempts < 6 && v.paused && !isAd) {
+                    autoPlayAttempts++;
+                    v.muted = false;
+                    v.play().catch(function(){});
+                  }
+                }, 550);
+              } catch (err) {}
+            })();
+        """.trimIndent()
+        playerWebView.evaluateJavascript(script, null)
+    }
+
+    private fun buildYouTubeIframeHtml(initialVideoId: String): String {
+        val currentQid = synchronized(stateLock) { currentSong?.queueId.orEmpty().replace("'", "") }
         return """
             <!doctype html>
             <html>
             <head>
               <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0">
+              <meta name="referrer" content="strict-origin-when-cross-origin">
               <style>
                 html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: #07090D; overflow: hidden; }
                 #player { width: 100%; height: 100%; }
@@ -927,6 +1167,7 @@ class MainActivity : AppCompatActivity() {
               <script>
                 var player = null;
                 var pendingVideoId = '$initialVideoId';
+                var activeQid = '$currentQid';
                 function onYouTubeIframeAPIReady() {
                   player = new YT.Player('player', {
                     width: '100%',
@@ -935,6 +1176,9 @@ class MainActivity : AppCompatActivity() {
                     playerVars: {
                       autoplay: 1,
                       playsinline: 1,
+                      enablejsapi: 1,
+                      origin: 'https://com.example.karaokeyoutube',
+                      widget_referrer: 'https://com.example.karaokeyoutube',
                       rel: 0,
                       modestbranding: 1,
                       fs: 1
@@ -947,7 +1191,7 @@ class MainActivity : AppCompatActivity() {
                         } else if (e.data === YT.PlayerState.PAUSED) {
                           AndroidBridge.onStateChanged(false);
                         } else if (e.data === YT.PlayerState.ENDED) {
-                          AndroidBridge.onVideoEnded();
+                          AndroidBridge.onVideoEnded(activeQid);
                         }
                       },
                       onError: function(e) {
@@ -986,8 +1230,21 @@ class MainActivity : AppCompatActivity() {
 
     inner class PlayerJsBridge {
         @JavascriptInterface
-        fun onVideoEnded() {
-            playNextFromQueue()
+        fun onVideoEnded(endedQueueId: String) {
+            if (!autoNextSong) return
+            val shouldAdvance: Boolean
+            synchronized(stateLock) {
+                val curId = currentSong?.queueId
+                if (curId != null && (endedQueueId.isBlank() || endedQueueId == curId) && lastAutoEndedQueueId != curId) {
+                    lastAutoEndedQueueId = curId
+                    shouldAdvance = true
+                } else {
+                    shouldAdvance = false
+                }
+            }
+            if (shouldAdvance) {
+                playNextFromQueue()
+            }
         }
 
         @JavascriptInterface
@@ -1000,15 +1257,179 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun onPlayerError(code: Int) {
+            val fallbackVideoId = synchronized(stateLock) { currentSong?.videoId }
             runOnUiThread {
-                Toast.makeText(
-                    this@MainActivity,
-                    "Video không hỗ trợ phát nhúng (mã $code). Hãy chuyển bài khác.",
-                    Toast.LENGTH_LONG
-                ).show()
+                if (!activeVideoLoadedInDirectMode && !fallbackVideoId.isNullOrBlank()) {
+                    Toast.makeText(
+                        this@MainActivity,
+                        "Tự động chuyển sang trình phát YouTube trực tiếp để tránh lỗi $code...",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    loadVideoIntoPlayer(fallbackVideoId, forceDirect = true)
+                } else {
+                    Toast.makeText(
+                        this@MainActivity,
+                        "Không phát được video (mã $code). Hãy chọn bài khác.",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
             }
         }
     }
+
+    // --- Settings Dialog (v1.1) ---
+
+    private fun showSettingsDialog() {
+        val scroll = ScrollView(this)
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(14), dp(18), dp(10))
+            setBackgroundColor(Color.parseColor("#13161E"))
+        }
+        scroll.addView(container)
+
+        fun addSectionLabel(text: String, topMarginDp: Int = 12) {
+            val tv = TextView(this).apply {
+                this.text = text
+                setTextColor(Color.parseColor("#F59E0B"))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                typeface = Typeface.DEFAULT_BOLD
+                setPadding(0, dp(topMarginDp), 0, dp(4))
+            }
+            container.addView(tv)
+        }
+
+        val infoText = TextView(this).apply {
+            text = "Karaoke YouTube · Phiên bản $APP_VERSION\nTác giả: $authorName"
+            setTextColor(Color.parseColor("#E5E7EB"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            background = roundedBg("#0B0D12", 10, "#252B3B")
+        }
+        container.addView(infoText)
+
+        addSectionLabel("Tên tác giả / Chủ phòng hát")
+        val authorInput = EditText(this).apply {
+            setText(authorName)
+            hint = "Nhập tên tác giả..."
+            setHintTextColor(Color.parseColor("#6B7280"))
+            setTextColor(Color.parseColor("#F4F5F7"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            background = roundedBg("#0B0D12", 8, "#2A3040")
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            isSingleLine = true
+        }
+        container.addView(authorInput)
+
+        addSectionLabel("Chế độ phát video YouTube")
+        val modeGroup = RadioGroup(this).apply {
+            orientation = RadioGroup.VERTICAL
+        }
+        val rbDirect = RadioButton(this).apply {
+            id = View.generateViewId()
+            text = "YouTube trực tiếp (Chống lỗi 152 - Khuyên dùng)"
+            setTextColor(Color.parseColor("#F4F5F7"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+        }
+        val rbIframe = RadioButton(this).apply {
+            id = View.generateViewId()
+            text = "IFrame nhúng (Tự chuyển trực tiếp khi gặp lỗi 152)"
+            setTextColor(Color.parseColor("#F4F5F7"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+        }
+        modeGroup.addView(rbDirect)
+        modeGroup.addView(rbIframe)
+        modeGroup.check(if (playerMode == PLAYER_MODE_IFRAME) rbIframe.id else rbDirect.id)
+        container.addView(modeGroup)
+
+        addSectionLabel("Tùy chọn hát Karaoke")
+        val cbAutoKaraoke = CheckBox(this).apply {
+            text = "Tự thêm chữ \"karaoke\" khi tìm kiếm"
+            isChecked = autoKaraokeSuffix
+            setTextColor(Color.parseColor("#F4F5F7"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+        }
+        val cbAutoNext = CheckBox(this).apply {
+            text = "Tự động chuyển bài tiếp theo khi hát xong"
+            isChecked = autoNextSong
+            setTextColor(Color.parseColor("#F4F5F7"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+        }
+        val cbKeepScreen = CheckBox(this).apply {
+            text = "Giữ màn hình luôn sáng khi hát"
+            isChecked = keepScreenOn
+            setTextColor(Color.parseColor("#F4F5F7"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+        }
+        container.addView(cbAutoKaraoke)
+        container.addView(cbAutoNext)
+        container.addView(cbKeepScreen)
+
+        addSectionLabel("YouTube Data API v3 Key (Tùy chọn)")
+        val apiKeyInput = EditText(this).apply {
+            setText(youtubeApiKey)
+            hint = "Để trống để tìm trực tiếp không cần Key"
+            setHintTextColor(Color.parseColor("#6B7280"))
+            setTextColor(Color.parseColor("#F4F5F7"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            background = roundedBg("#0B0D12", 8, "#2A3040")
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            isSingleLine = true
+        }
+        container.addView(apiKeyInput)
+
+        val clearFavBtn = makeActionButton("Xóa toàn bộ bài Yêu thích", "#2A1B22", "#FDA4AF", 12).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(14) }
+            setOnClickListener {
+                synchronized(stateLock) {
+                    favorites.clear()
+                    saveFavoritesLocked()
+                }
+                refreshUi()
+                Toast.makeText(this@MainActivity, "Đã xóa toàn bộ danh sách Yêu thích", Toast.LENGTH_SHORT).show()
+            }
+        }
+        container.addView(clearFavBtn)
+
+        AlertDialog.Builder(this)
+            .setTitle("Cài đặt ứng dụng (v$APP_VERSION)")
+            .setView(scroll)
+            .setPositiveButton("Lưu cài đặt") { _, _ ->
+                val newAuthor = authorInput.text.toString().trim().ifEmpty { DEFAULT_AUTHOR }
+                val newMode = if (modeGroup.checkedRadioButtonId == rbIframe.id) {
+                    PLAYER_MODE_IFRAME
+                } else {
+                    PLAYER_MODE_DIRECT
+                }
+                val modeChanged = newMode != playerMode
+
+                authorName = newAuthor
+                playerMode = newMode
+                autoKaraokeSuffix = cbAutoKaraoke.isChecked
+                autoNextSong = cbAutoNext.isChecked
+                keepScreenOn = cbKeepScreen.isChecked
+                youtubeApiKey = apiKeyInput.text.toString().trim()
+
+                saveSettings()
+                applyKeepScreenOnFlag()
+                authorSubtitleView.text = "v$APP_VERSION · Tác giả: $authorName"
+
+                if (modeChanged) {
+                    val curVid = synchronized(stateLock) { currentSong?.videoId }
+                    if (!curVid.isNullOrBlank()) {
+                        loadVideoIntoPlayer(curVid, forceDirect = false)
+                    }
+                }
+                Toast.makeText(this, "Đã lưu cài đặt v$APP_VERSION", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("Đóng", null)
+            .show()
+    }
+
+    // --- Favorites Storage ---
 
     private fun isFavorite(videoId: String): Boolean {
         synchronized(stateLock) {
@@ -1040,8 +1461,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun loadFavorites() {
-        val prefs = getSharedPreferences(prefsName, MODE_PRIVATE)
-        val raw = prefs.getString(prefsFavKey, "[]") ?: "[]"
+        val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+        val raw = prefs.getString(PREF_FAV_KEY, "[]") ?: "[]"
         try {
             val arr = JSONArray(raw)
             synchronized(stateLock) {
@@ -1064,9 +1485,9 @@ class MainActivity : AppCompatActivity() {
         for (song in favorites) {
             arr.put(song.toJson())
         }
-        getSharedPreferences(prefsName, MODE_PRIVATE)
+        getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
             .edit()
-            .putString(prefsFavKey, arr.toString())
+            .putString(PREF_FAV_KEY, arr.toString())
             .apply()
     }
 
@@ -1091,11 +1512,12 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        authorSubtitleView.text = "v$APP_VERSION · Tác giả: $authorName"
         nowPlayingTitleView.text = cur?.title ?: "Chưa phát bài hát nào"
         nowPlayingSubView.text = when {
             cur != null && nextTitle != null -> "${cur.channel} · Tiếp theo: $nextTitle"
             cur != null -> cur.channel
-            else -> "Tìm tên bài hát, bấm Mic hoặc dán link YouTube"
+            else -> "Chọn bài hát bên dưới hoặc tìm theo tên / giọng nói / link YouTube"
         }
         playPauseBtn.text = if (playing) "Tạm dừng" else "Phát"
         nextBtn.text = "Qua bài ($queueSize)"
@@ -1118,6 +1540,43 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    // --- Async Thumbnail Loader with LruCache ---
+
+    private fun loadThumbnailInto(imageView: ImageView, song: KaraokeSong) {
+        val key = song.videoId
+        imageView.tag = key
+        val cached = thumbnailCache.get(key)
+        if (cached != null) {
+            imageView.setImageBitmap(cached)
+            return
+        }
+        imageView.setImageDrawable(null)
+        thumbnailExecutor.execute {
+            val bmp = try {
+                val conn = (URL(song.thumbnailUrl).openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 6000
+                    readTimeout = 6000
+                    setRequestProperty("User-Agent", "Mozilla/5.0")
+                }
+                val stream = conn.inputStream
+                val decoded = BitmapFactory.decodeStream(stream)
+                stream.close()
+                conn.disconnect()
+                decoded
+            } catch (_: Exception) {
+                null
+            }
+            if (bmp != null) {
+                thumbnailCache.put(key, bmp)
+                runOnUiThread {
+                    if (imageView.tag == key) {
+                        imageView.setImageBitmap(bmp)
+                    }
+                }
+            }
+        }
+    }
+
     private inner class SongListAdapter : BaseAdapter() {
         private var items: List<KaraokeSong> = emptyList()
         private var mode: ActiveTab = ActiveTab.SEARCH
@@ -1136,15 +1595,42 @@ class MainActivity : AppCompatActivity() {
             val song = items[position]
             val row = LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.VERTICAL
-                setPadding(dp(10), dp(10), dp(10), dp(10))
+                setPadding(dp(8), dp(10), dp(8), dp(10))
                 setBackgroundColor(Color.parseColor("#0B0D12"))
+            }
+
+            // Top section: Thumbnail Image + Title & Channel Metadata
+            val topInfoRow = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+
+            val thumbView = ImageView(this@MainActivity).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(112), dp(63)).apply {
+                    marginEnd = dp(10)
+                }
+                scaleType = ImageView.ScaleType.CENTER_CROP
+                background = roundedBg("#161B26", 8, "#252B3B")
+                clipToOutline = true
+                outlineProvider = object : ViewOutlineProvider() {
+                    override fun getOutline(view: View, outline: Outline) {
+                        outline.setRoundRect(0, 0, view.width, view.height, dp(8).toFloat())
+                    }
+                }
+                setOnClickListener { playSongNow(song) }
+            }
+            loadThumbnailInto(thumbView, song)
+
+            val textCol = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             }
 
             val titlePrefix = if (mode == ActiveTab.QUEUE) "${position + 1}. " else ""
             val titleView = TextView(this@MainActivity).apply {
                 text = titlePrefix + song.title
                 setTextColor(Color.parseColor("#F4F5F7"))
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
                 typeface = Typeface.DEFAULT_BOLD
                 maxLines = 2
                 ellipsize = TextUtils.TruncateAt.END
@@ -1160,13 +1646,23 @@ class MainActivity : AppCompatActivity() {
                     if (mode == ActiveTab.QUEUE && song.isPriority) Color.parseColor("#FBBF24")
                     else Color.parseColor("#9CA3AF")
                 )
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                setPadding(0, dp(3), 0, dp(8))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                setPadding(0, dp(4), 0, 0)
             }
 
+            textCol.addView(titleView)
+            textCol.addView(metaView)
+
+            topInfoRow.addView(thumbView)
+            topInfoRow.addView(textCol)
+
+            // Bottom section: KTV Action Buttons
             val actionsRow = LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, dp(8), 0, 0)
             }
             val actionMargin = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -1189,28 +1685,31 @@ class MainActivity : AppCompatActivity() {
                 }
                 actionsRow.addView(delBtn)
             } else {
-                val prioBtn = makeActionButton("Ưu tiên", "#2B2111", "#FBBF24", 12).apply {
+                val playBtn = makeActionButton("Hát ngay", "#F59E0B", "#0B0D12", 11).apply {
+                    setOnClickListener { playSongNow(song) }
+                }
+                val prioBtn = makeActionButton("Ưu tiên", "#2B2111", "#FBBF24", 11).apply {
                     setOnClickListener { enqueueSong(song, true) }
                 }
-                val addBtn = makeActionButton("+ Hàng chờ", "#1E2433", "#F4F5F7", 12).apply {
+                val addBtn = makeActionButton("+ Chờ", "#1E2433", "#F4F5F7", 11).apply {
                     setOnClickListener { enqueueSong(song, false) }
                 }
                 val favSelected = isFavorite(song.videoId)
                 val favBtn = makeActionButton(
-                    if (favSelected) "Đã thích" else "Yêu thích",
+                    if (favSelected) "Đã thích" else "Thích",
                     if (favSelected) "#3B1724" else "#161B26",
                     if (favSelected) "#FDA4AF" else "#9CA3AF",
                     10
                 ).apply {
                     setOnClickListener { toggleFavorite(song) }
                 }
+                actionsRow.addView(playBtn, LinearLayout.LayoutParams(actionMargin))
                 actionsRow.addView(prioBtn, LinearLayout.LayoutParams(actionMargin))
                 actionsRow.addView(addBtn, LinearLayout.LayoutParams(actionMargin))
                 actionsRow.addView(favBtn)
             }
 
-            row.addView(titleView)
-            row.addView(metaView)
+            row.addView(topInfoRow)
             row.addView(actionsRow)
             return row
         }
@@ -1241,7 +1740,7 @@ class MainActivity : AppCompatActivity() {
         AlertDialog.Builder(this)
             .setTitle("Remote Karaoke qua Wi-Fi")
             .setMessage(
-                "Kết nối điện thoại khác cùng mạng Wi-Fi, sau đó mở trình duyệt và truy cập địa chỉ:\n\n$url\n\nBạn có thể tìm bài, bấm Ưu tiên, Qua bài và Tạm dừng từ xa."
+                "Kết nối điện thoại khác cùng mạng Wi-Fi, sau đó mở trình duyệt và truy cập địa chỉ:\n\n$url\n\nBạn có thể tìm bài có hình ảnh, bấm Ưu tiên, Qua bài và Tạm dừng từ xa."
             )
             .setPositiveButton("Sao chép link") { _, _ ->
                 val clipboard = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
@@ -1317,7 +1816,7 @@ class MainActivity : AppCompatActivity() {
                 "/api/search" -> {
                     val q = queryParams["q"].orEmpty()
                     val found = try {
-                        YouTubeSearchHelper.searchKaraoke(q, youtubeApiKey)
+                        YouTubeSearchHelper.searchKaraoke(q, youtubeApiKey, autoKaraokeSuffix)
                     } catch (_: Exception) {
                         emptyList()
                     }
@@ -1391,6 +1890,8 @@ class MainActivity : AppCompatActivity() {
     private fun buildStateJson(): String {
         val obj = JSONObject()
         synchronized(stateLock) {
+            obj.put("version", APP_VERSION)
+            obj.put("author", authorName)
             obj.put("currentSong", currentSong?.toJson() ?: JSONObject.NULL)
             obj.put("isPlaying", isPlaying)
             val arr = JSONArray()
@@ -1415,30 +1916,35 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun buildRemoteWebUiHtml(): String {
+        val safeAuthor = authorName.replace("<", "&lt;").replace(">", "&gt;")
         return """
             <!doctype html>
             <html lang="vi">
             <head>
               <meta charset="utf-8">
               <meta name="viewport" content="width=device-width, initial-scale=1.0">
-              <title>Karaoke YouTube Remote</title>
+              <title>Karaoke YouTube Remote v$APP_VERSION</title>
               <style>
                 body { margin:0; font-family:system-ui,sans-serif; background:#0B0D12; color:#F4F5F7; padding:14px; }
-                h2 { margin:0 0 10px; font-size:18px; color:#F59E0B; }
+                h2 { margin:0; font-size:18px; color:#F59E0B; }
+                .sub { font-size:12px; color:#9CA3AF; margin:2px 0 12px; }
                 .card { background:#13161E; border:1px solid #242A38; border-radius:12px; padding:12px; margin-bottom:12px; }
                 .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+                .song-head { display:flex; gap:10px; align-items:center; margin-bottom:8px; }
+                .thumb { width:96px; height:54px; border-radius:8px; object-fit:cover; background:#1B202C; flex-shrink:0; }
                 input { flex:1; min-width:160px; height:42px; border-radius:10px; border:1px solid #2C3345; background:#0B0D12; color:#fff; padding:0 12px; font-size:14px; }
-                button { height:40px; border:none; border-radius:10px; padding:0 14px; font-weight:600; cursor:pointer; background:#1F2535; color:#F4F5F7; }
+                button { height:38px; border:none; border-radius:9px; padding:0 12px; font-weight:600; cursor:pointer; background:#1F2535; color:#F4F5F7; font-size:13px; }
                 button.primary { background:#F59E0B; color:#0B0D12; }
                 button.danger { background:#3B1724; color:#FDA4AF; }
                 .item { border-top:1px solid #1E2433; padding:10px 0; }
                 .item:first-child { border-top:none; }
-                .title { font-size:14px; font-weight:600; margin-bottom:4px; }
-                .meta { font-size:12px; color:#9CA3AF; margin-bottom:8px; }
+                .title { font-size:14px; font-weight:600; margin-bottom:3px; line-height:1.3; }
+                .meta { font-size:12px; color:#9CA3AF; }
               </style>
             </head>
             <body>
               <h2>Karaoke YouTube Remote</h2>
+              <div class="sub">Phiên bản $APP_VERSION · Tác giả: $safeAuthor</div>
               <div class="card">
                 <div id="nowTitle" class="title">Chưa phát bài hát</div>
                 <div class="row" style="margin-top:8px;">
@@ -1469,8 +1975,10 @@ class MainActivity : AppCompatActivity() {
                   d.queue.forEach((s, idx) => {
                     const div = document.createElement('div');
                     div.className = 'item';
-                    div.innerHTML = '<div class="title">' + (idx + 1) + '. ' + esc(s.title) + '</div>' +
-                      '<div class="meta">' + esc(s.channel) + (s.isPriority ? ' · Ưu tiên' : '') + '</div>' +
+                    const imgSrc = 'https://i.ytimg.com/vi/' + encodeURIComponent(s.videoId) + '/mqdefault.jpg';
+                    div.innerHTML = '<div class="song-head"><img class="thumb" src="' + imgSrc + '" alt="" /><div>' +
+                      '<div class="title">' + (idx + 1) + '. ' + esc(s.title) + '</div>' +
+                      '<div class="meta">' + esc(s.channel) + (s.isPriority ? ' · Ưu tiên' : '') + '</div></div></div>' +
                       '<div class="row"><button onclick="cmd(\'/api/prioritize?id=' + encodeURIComponent(s.queueId) + '\')">Đẩy lên đầu</button>' +
                       '<button class="danger" onclick="cmd(\'/api/remove?id=' + encodeURIComponent(s.queueId) + '\')">Xóa</button></div>';
                     ql.appendChild(div);
@@ -1488,6 +1996,9 @@ class MainActivity : AppCompatActivity() {
                   d.results.forEach(s => {
                     const div = document.createElement('div');
                     div.className = 'item';
+                    const imgSrc = 'https://i.ytimg.com/vi/' + encodeURIComponent(s.videoId) + '/mqdefault.jpg';
+                    div.innerHTML = '<div class="song-head"><img class="thumb" src="' + imgSrc + '" alt="" /><div>' +
+                      '<div class="title">' + esc(s.title) + '</div><div class="meta">' + esc(s.channel) + (s.duration ? ' · ' + esc(s.duration) : '') + '</div></div></div>';
                     const b1 = document.createElement('button');
                     b1.className = 'primary';
                     b1.textContent = 'Ưu tiên';
@@ -1498,7 +2009,6 @@ class MainActivity : AppCompatActivity() {
                     const b3 = document.createElement('button');
                     b3.textContent = 'Hát ngay';
                     b3.onclick = () => playNow(s);
-                    div.innerHTML = '<div class="title">' + esc(s.title) + '</div><div class="meta">' + esc(s.channel) + (s.duration ? ' · ' + esc(s.duration) : '') + '</div>';
                     const row = document.createElement('div');
                     row.className = 'row';
                     row.append(b1, b2, b3);
@@ -1533,6 +2043,7 @@ class MainActivity : AppCompatActivity() {
             // Ignore
         }
         executor.shutdownNow()
+        thumbnailExecutor.shutdownNow()
         playerWebView.destroy()
         super.onDestroy()
     }
