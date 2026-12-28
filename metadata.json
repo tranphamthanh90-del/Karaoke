@@ -1,0 +1,6 @@
+{
+  "name": "Karaoke YouTube Studio",
+  "description": "Ứng dụng hát Karaoke YouTube kèm hàng chờ ưu tiên, tìm kiếm giọng nói và điều khiển từ xa qua điện thoại theo thời gian thực.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
