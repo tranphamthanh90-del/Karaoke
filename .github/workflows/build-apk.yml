@@ -2,6 +2,10 @@ name: Build Android APK v2.0
 
 on:
   push:
+    branches:
+      - main
+      - master
+      - "**"
   workflow_dispatch:
 
 jobs:
@@ -23,8 +27,10 @@ jobs:
         with:
           gradle-version: '8.7'
 
-      - name: Verify fixed signing keystore
-        run: test -f android/app/debug.keystore
+      - name: Restore fixed signing keystore
+        run: |
+          tr -d '\r\n ' < android/app/debug-keystore.txt | base64 -d > android/app/debug.keystore
+          ls -lh android/app/debug.keystore
 
       - name: Build Debug APK (v2.0)
         working-directory: android
