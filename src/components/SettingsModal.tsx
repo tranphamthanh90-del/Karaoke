@@ -7,7 +7,7 @@ export interface AppSettings {
   autoNext: boolean;
 }
 
-export const APP_VERSION = '1.2';
+export const APP_VERSION = '2.0';
 export const DEFAULT_APP_SETTINGS: AppSettings = {
   authorName: 'Trần Phạm Thành',
   autoKaraoke: true,

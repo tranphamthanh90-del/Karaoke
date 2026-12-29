@@ -1,17 +1,20 @@
 package com.example.karaokeyoutube
 
 import android.annotation.SuppressLint
+import android.app.UiModeManager
 import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.ActivityInfo
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.Outline
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.StateListDrawable
 import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
@@ -78,13 +81,14 @@ import java.util.regex.Pattern
 class MainActivity : AppCompatActivity() {
 
     companion object {
-        private const val APP_VERSION = "1.2"
+        private const val APP_VERSION = "2.0"
         private const val DEFAULT_AUTHOR = "Trần Phạm Thành"
 
         private const val PREFS_NAME = "karaoke_youtube_prefs"
         private const val PREF_FAV_KEY = "favorites_json"
         private const val PREF_AUTHOR_KEY = "app_author_name"
         private const val PREF_PLAYER_MODE = "player_mode"
+        private const val PREF_ORIENTATION_MODE = "orientation_mode"
         private const val PREF_AUTO_KARAOKE = "auto_karaoke_suffix"
         private const val PREF_AUTO_NEXT = "auto_next_song"
         private const val PREF_KEEP_SCREEN_ON = "keep_screen_on"
@@ -92,6 +96,10 @@ class MainActivity : AppCompatActivity() {
 
         private const val PLAYER_MODE_DIRECT = "direct"
         private const val PLAYER_MODE_IFRAME = "iframe"
+
+        private const val ORIENTATION_AUTO = "auto"
+        private const val ORIENTATION_LANDSCAPE = "landscape"
+        private const val ORIENTATION_PORTRAIT = "portrait"
     }
 
     data class KaraokeSong(
@@ -422,11 +430,19 @@ class MainActivity : AppCompatActivity() {
     // --- Views ---
     private lateinit var rootContainer: FrameLayout
     private lateinit var mainContentLayout: LinearLayout
+    private lateinit var bodyContainer: LinearLayout
+    private lateinit var stagePane: LinearLayout
+    private lateinit var consolePane: LinearLayout
     private lateinit var fullscreenContainer: FrameLayout
     private var customView: View? = null
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
 
+    private var orientationMode: String = ORIENTATION_AUTO
+    private var theaterMode: Boolean = false
+
     private lateinit var authorSubtitleView: TextView
+    private lateinit var rotateBtn: Button
+    private lateinit var theaterBtn: Button
     private lateinit var playerWebView: WebView
     private lateinit var nowPlayingTitleView: TextView
     private lateinit var nowPlayingSubView: TextView
@@ -464,12 +480,126 @@ class MainActivity : AppCompatActivity() {
 
         loadSettings()
         applyKeepScreenOnFlag()
+        applyOrientationSetting()
         loadFavorites()
         buildUi()
+        applyResponsiveLayout(isCurrentlyLandscape())
         setupBackHandler()
         startWifiRemoteServer()
 
         performSearch("nhạc trẻ karaoke beat chuẩn")
+    }
+
+    private fun isTelevisionDevice(): Boolean {
+        val uiModeManager = getSystemService(UI_MODE_SERVICE) as? UiModeManager
+        return uiModeManager?.currentModeType == Configuration.UI_MODE_TYPE_TELEVISION
+    }
+
+    private fun isCurrentlyLandscape(): Boolean {
+        return resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE ||
+            resources.displayMetrics.widthPixels > resources.displayMetrics.heightPixels
+    }
+
+    private fun applyOrientationSetting() {
+        requestedOrientation = when (orientationMode) {
+            ORIENTATION_LANDSCAPE -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            ORIENTATION_PORTRAIT -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+            else -> ActivityInfo.SCREEN_ORIENTATION_FULL_USER
+        }
+    }
+
+    private fun toggleOrientationMode() {
+        val currentlyLand = isCurrentlyLandscape()
+        orientationMode = if (currentlyLand) ORIENTATION_PORTRAIT else ORIENTATION_LANDSCAPE
+        if (orientationMode == ORIENTATION_PORTRAIT) {
+            theaterMode = false
+        }
+        saveSettings()
+        applyOrientationSetting()
+        applyResponsiveLayout(orientationMode == ORIENTATION_LANDSCAPE)
+        val msg = if (orientationMode == ORIENTATION_LANDSCAPE) {
+            "Đã chuyển chế độ Quay ngang (Android Box / TV)"
+        } else {
+            "Đã chuyển chế độ Quay dọc (Điện thoại)"
+        }
+        Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+    }
+
+    private fun toggleTheaterMode() {
+        theaterMode = !theaterMode
+        if (theaterMode && !isCurrentlyLandscape()) {
+            orientationMode = ORIENTATION_LANDSCAPE
+            saveSettings()
+            applyOrientationSetting()
+        }
+        applyResponsiveLayout(isCurrentlyLandscape() || orientationMode == ORIENTATION_LANDSCAPE)
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        val land = newConfig.orientation == Configuration.ORIENTATION_LANDSCAPE
+        if (!land) {
+            theaterMode = false
+        }
+        applyResponsiveLayout(land)
+    }
+
+    private fun applyResponsiveLayout(isLandscape: Boolean) {
+        if (!::bodyContainer.isInitialized) return
+        val metrics = resources.displayMetrics
+        val widthPx = metrics.widthPixels
+
+        if (isLandscape) {
+            bodyContainer.orientation = LinearLayout.HORIZONTAL
+            if (theaterMode) {
+                consolePane.visibility = View.GONE
+                stagePane.layoutParams = LinearLayout.LayoutParams(
+                    0,
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    1f
+                )
+            } else {
+                consolePane.visibility = View.VISIBLE
+                stagePane.layoutParams = LinearLayout.LayoutParams(
+                    0,
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    1.38f
+                )
+                consolePane.layoutParams = LinearLayout.LayoutParams(
+                    0,
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    1f
+                )
+            }
+            playerWebView.layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            )
+            rotateBtn.text = "Quay dọc"
+            theaterBtn.visibility = View.VISIBLE
+            theaterBtn.text = if (theaterMode) "Hiện bài hát" else "Phóng to TV"
+        } else {
+            bodyContainer.orientation = LinearLayout.VERTICAL
+            consolePane.visibility = View.VISIBLE
+            stagePane.layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+            consolePane.layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            )
+            val portraitHeight = (widthPx * 9 / 16).coerceAtLeast(dp(200))
+            playerWebView.layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                portraitHeight
+            )
+            rotateBtn.text = "Quay ngang"
+            theaterBtn.visibility = View.GONE
+        }
+        bodyContainer.requestLayout()
     }
 
     private fun loadSettings() {
@@ -477,6 +607,8 @@ class MainActivity : AppCompatActivity() {
         authorName = prefs.getString(PREF_AUTHOR_KEY, DEFAULT_AUTHOR)?.trim()
             .orEmpty().ifEmpty { DEFAULT_AUTHOR }
         playerMode = prefs.getString(PREF_PLAYER_MODE, PLAYER_MODE_DIRECT) ?: PLAYER_MODE_DIRECT
+        val defaultOrientation = if (isTelevisionDevice()) ORIENTATION_LANDSCAPE else ORIENTATION_AUTO
+        orientationMode = prefs.getString(PREF_ORIENTATION_MODE, defaultOrientation) ?: defaultOrientation
         autoKaraokeSuffix = prefs.getBoolean(PREF_AUTO_KARAOKE, true)
         autoNextSong = prefs.getBoolean(PREF_AUTO_NEXT, true)
         keepScreenOn = prefs.getBoolean(PREF_KEEP_SCREEN_ON, true)
@@ -488,6 +620,7 @@ class MainActivity : AppCompatActivity() {
             .edit()
             .putString(PREF_AUTHOR_KEY, authorName)
             .putString(PREF_PLAYER_MODE, playerMode)
+            .putString(PREF_ORIENTATION_MODE, orientationMode)
             .putBoolean(PREF_AUTO_KARAOKE, autoKaraokeSuffix)
             .putBoolean(PREF_AUTO_NEXT, autoNextSong)
             .putBoolean(PREF_KEEP_SCREEN_ON, keepScreenOn)
@@ -511,13 +644,26 @@ class MainActivity : AppCompatActivity() {
         ).toInt()
     }
 
-    private fun roundedBg(fillHex: String, radiusDp: Int = 10, strokeHex: String? = null): GradientDrawable {
+    private fun roundedBg(fillHex: String, radiusDp: Int = 10, strokeHex: String? = null, strokeWidthDp: Int = 1): GradientDrawable {
         return GradientDrawable().apply {
             setColor(Color.parseColor(fillHex))
             cornerRadius = dp(radiusDp).toFloat()
             if (strokeHex != null) {
-                setStroke(dp(1), Color.parseColor(strokeHex))
+                setStroke(dp(strokeWidthDp), Color.parseColor(strokeHex))
             }
+        }
+    }
+
+    private fun focusableButtonBg(fillHex: String, radiusDp: Int = 9): StateListDrawable {
+        return StateListDrawable().apply {
+            addState(
+                intArrayOf(android.R.attr.state_focused),
+                roundedBg(fillHex, radiusDp, "#FBBF24", 2)
+            )
+            addState(
+                intArrayOf(),
+                roundedBg(fillHex, radiusDp)
+            )
         }
     }
 
@@ -530,10 +676,11 @@ class MainActivity : AppCompatActivity() {
         return Button(this).apply {
             this.text = text
             isAllCaps = false
+            isFocusable = true
             setTextColor(Color.parseColor(textHex))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             typeface = Typeface.DEFAULT_BOLD
-            background = roundedBg(bgHex, 9)
+            background = focusableButtonBg(bgHex, 9)
             minHeight = dp(36)
             minimumHeight = dp(36)
             minWidth = 0
@@ -563,23 +710,23 @@ class MainActivity : AppCompatActivity() {
             insets
         }
 
-        // 1. Header Bar with Author & Version 1.1 + Settings + Remote Wi-Fi
+        // 1. Header Bar with Author & Version 2.0 + Rotate (Android Box) + Settings + Remote Wi-Fi
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(14), dp(10), dp(14), dp(8))
+            setPadding(dp(12), dp(8), dp(12), dp(6))
         }
 
         val brandBlock = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginEnd = dp(8)
+                marginEnd = dp(6)
             }
         }
         val brandTitle = TextView(this).apply {
             text = "Karaoke YouTube"
             setTextColor(Color.parseColor("#F4F5F7"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16.5f)
             typeface = Typeface.DEFAULT_BOLD
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
@@ -587,28 +734,57 @@ class MainActivity : AppCompatActivity() {
         authorSubtitleView = TextView(this).apply {
             text = "v$APP_VERSION · Tác giả: $authorName"
             setTextColor(Color.parseColor("#9CA3AF"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
         }
         brandBlock.addView(brandTitle)
         brandBlock.addView(authorSubtitleView)
 
-        val settingsBtn = makeActionButton("Cài đặt", "#1A202E", "#E5E7EB", 11).apply {
+        rotateBtn = makeActionButton("Quay ngang", "#1A202E", "#FBBF24", 9).apply {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { marginEnd = dp(6) }
+            ).apply { marginEnd = dp(5) }
+            setOnClickListener { toggleOrientationMode() }
+        }
+        val settingsBtn = makeActionButton("Cài đặt", "#1A202E", "#E5E7EB", 9).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { marginEnd = dp(5) }
             setOnClickListener { showSettingsDialog() }
         }
-        val remoteBtn = makeActionButton("Remote Wi-Fi", "#F59E0B", "#0B0D12", 12).apply {
+        val remoteBtn = makeActionButton("Remote", "#F59E0B", "#0B0D12", 10).apply {
             setOnClickListener { showRemoteInfoDialog() }
         }
 
         topBar.addView(brandBlock)
+        topBar.addView(rotateBtn)
         topBar.addView(settingsBtn)
         topBar.addView(remoteBtn)
         mainContentLayout.addView(topBar)
+
+        // Responsive Body Container (Vertical on Phone Portrait, 2-Column Split on Android Box / Landscape)
+        bodyContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            )
+        }
+        stagePane = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#0B0D12"))
+        }
+        consolePane = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#0F1219"))
+        }
+        bodyContainer.addView(stagePane)
+        bodyContainer.addView(consolePane)
+        mainContentLayout.addView(bodyContainer)
 
         // 2. YouTube WebView Stage (Exact 16:9 ratio + Hardware Layer for crisp video decoding)
         val screenWidth = resources.displayMetrics.widthPixels
@@ -696,7 +872,7 @@ class MainActivity : AppCompatActivity() {
         }
         CookieManager.getInstance().setAcceptCookie(true)
         CookieManager.getInstance().setAcceptThirdPartyCookies(playerWebView, true)
-        mainContentLayout.addView(playerWebView)
+        stagePane.addView(playerWebView)
 
         // 3. Now Playing & Transport Controls
         val controlBar = LinearLayout(this).apply {
@@ -740,6 +916,10 @@ class MainActivity : AppCompatActivity() {
         nextBtn = makeActionButton("Qua bài (0)", "#1E2433", "#E5E7EB", 10).apply {
             setOnClickListener { playNextFromQueue() }
         }
+        theaterBtn = makeActionButton("Phóng to TV", "#1E2433", "#93C5FD", 10).apply {
+            visibility = View.GONE
+            setOnClickListener { toggleTheaterMode() }
+        }
         val clearBtn = makeActionButton("Xóa chờ", "#2A1B22", "#FDA4AF", 9).apply {
             setOnClickListener { clearQueue() }
         }
@@ -753,15 +933,16 @@ class MainActivity : AppCompatActivity() {
         transportRow.addView(unmuteBtn, LinearLayout.LayoutParams(btnMargin))
         transportRow.addView(replayBtn, LinearLayout.LayoutParams(btnMargin))
         transportRow.addView(nextBtn, LinearLayout.LayoutParams(btnMargin))
+        transportRow.addView(theaterBtn, LinearLayout.LayoutParams(btnMargin))
         transportRow.addView(clearBtn)
         val transportScroll = HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false
             addView(transportRow)
         }
         controlBar.addView(transportScroll)
-        mainContentLayout.addView(controlBar)
+        stagePane.addView(controlBar)
 
-        // 4. Search Bar + Voice Search
+        // 4. Search Bar + Voice Search (Inside consolePane)
         val searchRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -805,7 +986,7 @@ class MainActivity : AppCompatActivity() {
         searchRow.addView(searchInput)
         searchRow.addView(voiceBtn)
         searchRow.addView(searchBtn)
-        mainContentLayout.addView(searchRow)
+        consolePane.addView(searchRow)
 
         // 5. Tabs Row
         val tabsRow = LinearLayout(this).apply {
@@ -830,7 +1011,7 @@ class MainActivity : AppCompatActivity() {
         tabsRow.addView(tabSearchBtn)
         tabsRow.addView(tabQueueBtn)
         tabsRow.addView(tabFavBtn)
-        mainContentLayout.addView(tabsRow)
+        consolePane.addView(tabsRow)
 
         // 6. Status line
         statusTextView = TextView(this).apply {
@@ -840,7 +1021,7 @@ class MainActivity : AppCompatActivity() {
             setPadding(dp(14), dp(2), dp(14), dp(4))
             visibility = View.GONE
         }
-        mainContentLayout.addView(statusTextView)
+        consolePane.addView(statusTextView)
 
         // 7. Song ListView (with Thumbnail Images)
         songAdapter = SongListAdapter()
@@ -859,7 +1040,7 @@ class MainActivity : AppCompatActivity() {
                 1f
             )
         }
-        mainContentLayout.addView(songListView)
+        consolePane.addView(songListView)
 
         fullscreenContainer = FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)
@@ -880,6 +1061,9 @@ class MainActivity : AppCompatActivity() {
             override fun handleOnBackPressed() {
                 if (customView != null) {
                     exitVideoFullscreen()
+                } else if (theaterMode) {
+                    theaterMode = false
+                    applyResponsiveLayout(isCurrentlyLandscape())
                 } else {
                     isEnabled = false
                     onBackPressedDispatcher.onBackPressed()
@@ -894,7 +1078,7 @@ class MainActivity : AppCompatActivity() {
         customViewCallback?.onCustomViewHidden()
         customViewCallback = null
         fullscreenContainer.visibility = View.GONE
-        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        applyOrientationSetting()
     }
 
     private fun hideKeyboard() {
@@ -1443,6 +1627,40 @@ class MainActivity : AppCompatActivity() {
         }
         container.addView(authorInput)
 
+        addSectionLabel("Chế độ xoay màn hình (Điện thoại / Android Box)")
+        val orientGroup = RadioGroup(this).apply {
+            orientation = RadioGroup.VERTICAL
+        }
+        val rbOrientAuto = RadioButton(this).apply {
+            id = View.generateViewId()
+            text = "Tự động xoay theo thiết bị"
+            setTextColor(Color.parseColor("#F4F5F7"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+        }
+        val rbOrientLand = RadioButton(this).apply {
+            id = View.generateViewId()
+            text = "Luôn quay ngang (Khuyên dùng cho Android Box / TV)"
+            setTextColor(Color.parseColor("#F4F5F7"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+        }
+        val rbOrientPort = RadioButton(this).apply {
+            id = View.generateViewId()
+            text = "Luôn quay dọc (Điện thoại)"
+            setTextColor(Color.parseColor("#F4F5F7"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+        }
+        orientGroup.addView(rbOrientAuto)
+        orientGroup.addView(rbOrientLand)
+        orientGroup.addView(rbOrientPort)
+        orientGroup.check(
+            when (orientationMode) {
+                ORIENTATION_LANDSCAPE -> rbOrientLand.id
+                ORIENTATION_PORTRAIT -> rbOrientPort.id
+                else -> rbOrientAuto.id
+            }
+        )
+        container.addView(orientGroup)
+
         addSectionLabel("Chế độ phát video YouTube")
         val modeGroup = RadioGroup(this).apply {
             orientation = RadioGroup.VERTICAL
@@ -1521,6 +1739,11 @@ class MainActivity : AppCompatActivity() {
             .setView(scroll)
             .setPositiveButton("Lưu cài đặt") { _, _ ->
                 val newAuthor = authorInput.text.toString().trim().ifEmpty { DEFAULT_AUTHOR }
+                val newOrient = when (orientGroup.checkedRadioButtonId) {
+                    rbOrientLand.id -> ORIENTATION_LANDSCAPE
+                    rbOrientPort.id -> ORIENTATION_PORTRAIT
+                    else -> ORIENTATION_AUTO
+                }
                 val newMode = if (modeGroup.checkedRadioButtonId == rbIframe.id) {
                     PLAYER_MODE_IFRAME
                 } else {
@@ -1529,6 +1752,10 @@ class MainActivity : AppCompatActivity() {
                 val modeChanged = newMode != playerMode
 
                 authorName = newAuthor
+                orientationMode = newOrient
+                if (orientationMode == ORIENTATION_PORTRAIT) {
+                    theaterMode = false
+                }
                 playerMode = newMode
                 autoKaraokeSuffix = cbAutoKaraoke.isChecked
                 autoNextSong = cbAutoNext.isChecked
@@ -1537,6 +1764,12 @@ class MainActivity : AppCompatActivity() {
 
                 saveSettings()
                 applyKeepScreenOnFlag()
+                applyOrientationSetting()
+                applyResponsiveLayout(
+                    if (orientationMode == ORIENTATION_LANDSCAPE) true
+                    else if (orientationMode == ORIENTATION_PORTRAIT) false
+                    else isCurrentlyLandscape()
+                )
                 authorSubtitleView.text = "v$APP_VERSION · Tác giả: $authorName"
 
                 if (modeChanged) {
@@ -1654,10 +1887,10 @@ class MainActivity : AppCompatActivity() {
     private fun styleTabButton(button: Button, selected: Boolean, label: String) {
         button.text = label
         if (selected) {
-            button.background = roundedBg("#F59E0B", 10)
+            button.background = focusableButtonBg("#F59E0B", 10)
             button.setTextColor(Color.parseColor("#0B0D12"))
         } else {
-            button.background = roundedBg("#151923", 10)
+            button.background = focusableButtonBg("#151923", 10)
             button.setTextColor(Color.parseColor("#9CA3AF"))
         }
     }
