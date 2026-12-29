@@ -14,12 +14,14 @@ import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.speech.RecognizerIntent
 import android.text.Html
 import android.text.TextUtils
 import android.util.LruCache
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.ViewOutlineProvider
@@ -38,6 +40,7 @@ import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ListView
@@ -75,7 +78,7 @@ import java.util.regex.Pattern
 class MainActivity : AppCompatActivity() {
 
     companion object {
-        private const val APP_VERSION = "1.1"
+        private const val APP_VERSION = "1.2"
         private const val DEFAULT_AUTHOR = "Trần Phạm Thành"
 
         private const val PREFS_NAME = "karaoke_youtube_prefs"
@@ -607,12 +610,15 @@ class MainActivity : AppCompatActivity() {
         topBar.addView(remoteBtn)
         mainContentLayout.addView(topBar)
 
-        // 2. YouTube WebView Stage (16:9 ratio)
+        // 2. YouTube WebView Stage (Exact 16:9 ratio + Hardware Layer for crisp video decoding)
         val screenWidth = resources.displayMetrics.widthPixels
-        val playerHeight = (screenWidth * 9 / 16).coerceAtLeast(dp(205)).coerceAtMost(dp(340))
+        val playerHeight = (screenWidth * 9 / 16).coerceAtLeast(dp(200))
         playerWebView = WebView(this).apply {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, playerHeight)
-            setBackgroundColor(Color.parseColor("#07090D"))
+            setBackgroundColor(Color.BLACK)
+            setLayerType(View.LAYER_TYPE_HARDWARE, null)
+            isVerticalScrollBarEnabled = false
+            isHorizontalScrollBarEnabled = false
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
             settings.mediaPlaybackRequiresUserGesture = false
@@ -651,8 +657,22 @@ class MainActivity : AppCompatActivity() {
                         injectDirectYouTubeController(activeQueueId)
                     }
                 }
+
+                override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
+                    super.doUpdateVisitedHistory(view, url, isReload)
+                    if (url != null && url.contains("youtube.com/watch")) {
+                        val activeQueueId = synchronized(stateLock) { currentSong?.queueId.orEmpty() }
+                        injectDirectYouTubeController(activeQueueId)
+                    }
+                }
             }
             webChromeClient = object : WebChromeClient() {
+                override fun getDefaultVideoPoster(): Bitmap {
+                    return Bitmap.createBitmap(10, 10, Bitmap.Config.ARGB_8888).apply {
+                        eraseColor(Color.BLACK)
+                    }
+                }
+
                 override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
                     if (view == null) return
                     customView?.let { fullscreenContainer.removeView(it) }
@@ -708,29 +728,37 @@ class MainActivity : AppCompatActivity() {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(0, dp(8), 0, 0)
         }
-        playPauseBtn = makeActionButton("Phát / Dừng", "#F59E0B", "#0B0D12", 13).apply {
+        playPauseBtn = makeActionButton("Phát / Dừng", "#F59E0B", "#0B0D12", 11).apply {
             setOnClickListener { togglePlayback() }
         }
-        val replayBtn = makeActionButton("Hát lại", "#1E2433", "#E5E7EB", 11).apply {
+        val unmuteBtn = makeActionButton("Bật tiếng", "#1E2433", "#FBBF24", 10).apply {
+            setOnClickListener { unmutePlayback() }
+        }
+        val replayBtn = makeActionButton("Hát lại", "#1E2433", "#E5E7EB", 10).apply {
             setOnClickListener { replayCurrentSong() }
         }
-        nextBtn = makeActionButton("Qua bài (0)", "#1E2433", "#E5E7EB", 11).apply {
+        nextBtn = makeActionButton("Qua bài (0)", "#1E2433", "#E5E7EB", 10).apply {
             setOnClickListener { playNextFromQueue() }
         }
-        val clearBtn = makeActionButton("Xóa chờ", "#2A1B22", "#FDA4AF", 10).apply {
+        val clearBtn = makeActionButton("Xóa chờ", "#2A1B22", "#FDA4AF", 9).apply {
             setOnClickListener { clearQueue() }
         }
 
         val btnMargin = LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT,
             ViewGroup.LayoutParams.WRAP_CONTENT
-        ).apply { marginEnd = dp(8) }
+        ).apply { marginEnd = dp(6) }
 
         transportRow.addView(playPauseBtn, LinearLayout.LayoutParams(btnMargin))
+        transportRow.addView(unmuteBtn, LinearLayout.LayoutParams(btnMargin))
         transportRow.addView(replayBtn, LinearLayout.LayoutParams(btnMargin))
         transportRow.addView(nextBtn, LinearLayout.LayoutParams(btnMargin))
         transportRow.addView(clearBtn)
-        controlBar.addView(transportRow)
+        val transportScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            addView(transportRow)
+        }
+        controlBar.addView(transportScroll)
         mainContentLayout.addView(controlBar)
 
         // 4. Search Bar + Voice Search
@@ -1034,15 +1062,36 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun unmutePlayback() {
+        runOnUiThread {
+            playerWebView.evaluateJavascript("if (window.unmuteKaraoke) window.unmuteKaraoke(true);", null)
+        }
+    }
+
     private fun replayCurrentSong() {
         runOnUiThread {
             playerWebView.evaluateJavascript("if (window.replayKaraoke) window.replayKaraoke();", null)
         }
     }
 
+    private fun dispatchTrustedWebViewTap(xRatio: Float, yRatio: Float) {
+        val w = playerWebView.width
+        val h = playerWebView.height
+        if (w <= 0 || h <= 0) return
+        val x = (xRatio.coerceIn(0.02f, 0.98f)) * w
+        val y = (yRatio.coerceIn(0.02f, 0.98f)) * h
+        val downTime = SystemClock.uptimeMillis()
+        val downEvent = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, x, y, 0)
+        val upEvent = MotionEvent.obtain(downTime, downTime + 45, MotionEvent.ACTION_UP, x, y, 0)
+        playerWebView.dispatchTouchEvent(downEvent)
+        playerWebView.dispatchTouchEvent(upEvent)
+        downEvent.recycle()
+        upEvent.recycle()
+    }
+
     /**
      * Loads a YouTube video using either:
-     * 1) Direct Mobile YouTube player (m.youtube.com/watch?v=...) — completely eliminates Error 152-4 / 150 / 101.
+     * 1) Direct Mobile YouTube player (m.youtube.com/watch?v=...) — avoids Error 152-4 and preserves native video surface.
      * 2) Fixed IFrame Embed player (with valid app origin https://com.example.karaokeyoutube) + auto-fallback to Direct mode on Error 152/153/150/101.
      */
     private fun loadVideoIntoPlayer(videoId: String, forceDirect: Boolean) {
@@ -1080,32 +1129,69 @@ class MainActivity : AppCompatActivity() {
         val script = """
             (function() {
               try {
-                if (!document.getElementById('karaoke-stage-css')) {
-                  var st = document.createElement('style');
-                  st.id = 'karaoke-stage-css';
-                  st.textContent =
-                    'html, body { background:#000 !important; overflow:hidden !important; margin:0 !important; padding:0 !important; } ' +
-                    '#player-container-id, .player-container, ytm-player { ' +
-                    '  position:fixed !important; top:0 !important; left:0 !important; right:0 !important; bottom:0 !important; ' +
-                    '  width:100vw !important; height:100vh !important; max-height:100vh !important; z-index:99999 !important; background:#000 !important; ' +
-                    '} ' +
-                    '.html5-video-player, video.html5-main-video { width:100% !important; height:100% !important; object-fit:contain !important; } ' +
-                    'ytm-mobile-topbar-renderer, .mobile-topbar-header, ytm-promoted-sparkles-web-renderer, ' +
-                    '.watch-below-the-player, ytm-single-column-watch-next-results-renderer > :not(#player-container-id) { display:none !important; }';
-                  document.head.appendChild(st);
-                }
+                var oldStyle = document.getElementById('karaoke-stage-css');
+                if (oldStyle) oldStyle.remove();
+                var st = document.createElement('style');
+                st.id = 'karaoke-stage-css';
+                st.textContent =
+                  'html, body { margin:0 !important; padding:0 !important; background:#000 !important; overflow:hidden !important; } ' +
+                  'ytm-mobile-topbar-renderer, .mobile-topbar-header, #header-bar, ytm-app-header, ' +
+                  'ytm-pivot-bar-renderer, ytm-open-app-button-renderer, ytm-mealbar-promo-renderer, ' +
+                  'ytm-promoted-sparkles-web-renderer, ytm-watch-metadata, .watch-below-the-player, ' +
+                  'ytm-item-section-renderer, ytm-engagement-panel-section-list-renderer, .ytm-autonav-bar { display:none !important; } ' +
+                  '#app, .page-container, ytm-watch { margin-top:0 !important; padding-top:0 !important; top:0 !important; } ' +
+                  '#player-container-id { top:0 !important; margin-top:0 !important; padding-top:0 !important; }';
+                document.head.appendChild(st);
+                window.scrollTo(0, 0);
+
                 window.__karaokeQid = '$safeQid';
                 window.__karaokeEndedSent = false;
+                window.__karaokeUnmuteTaps = 0;
+
+                window.unmuteKaraoke = function(allowTap) {
+                  try {
+                    var mp = document.getElementById('movie_player');
+                    if (mp && typeof mp.unMute === 'function') {
+                      mp.unMute();
+                      if (typeof mp.setVolume === 'function') mp.setVolume(100);
+                    }
+                    var v = document.querySelector('video');
+                    if (v) {
+                      v.muted = false;
+                      v.volume = 1.0;
+                    }
+                    var btn = document.querySelector('.ytp-unmute, button.ytp-unmute, .ytm-mute-button, [aria-label*="Bật tiếng"], [aria-label*="bật tiếng"], [aria-label*="Unmute"], [aria-label*="unmute"]');
+                    if (btn) {
+                      var r = btn.getBoundingClientRect();
+                      if (r.width > 4 && r.height > 4) {
+                        btn.click();
+                        if (allowTap && window.innerWidth > 0 && window.innerHeight > 0) {
+                          var rx = (r.left + r.width / 2) / window.innerWidth;
+                          var ry = (r.top + r.height / 2) / window.innerHeight;
+                          AndroidBridge.tapWebView(rx, ry);
+                        }
+                      }
+                    }
+                  } catch (e) {}
+                };
 
                 window.toggleKaraoke = function() {
                   var v = document.querySelector('video');
                   if (!v) return;
-                  if (v.paused) { v.play().catch(function(){}); } else { v.pause(); }
+                  if (v.paused) {
+                    v.muted = false;
+                    v.volume = 1.0;
+                    v.play().catch(function(){});
+                  } else {
+                    v.pause();
+                  }
                 };
                 window.replayKaraoke = function() {
                   var v = document.querySelector('video');
                   if (!v) return;
                   v.currentTime = 0;
+                  v.muted = false;
+                  v.volume = 1.0;
                   v.play().catch(function(){});
                 };
                 window.stopKaraoke = function() {
@@ -1116,12 +1202,33 @@ class MainActivity : AppCompatActivity() {
                 if (window.__karaokeWatcher) clearInterval(window.__karaokeWatcher);
                 var autoPlayAttempts = 0;
                 window.__karaokeWatcher = setInterval(function() {
+                  window.scrollTo(0, 0);
+
                   var skipBtn = document.querySelector('.ytp-skip-ad-button, .ytp-ad-skip-button, .ytp-ad-skip-button-modern');
                   if (skipBtn) { try { skipBtn.click(); } catch(e) {} }
+
+                  // Auto-unmute whenever YouTube displays the "Nhấn để bật tiếng" overlay or mutes the video
+                  var unmuteOverlay = document.querySelector('.ytp-unmute, button.ytp-unmute');
+                  if (unmuteOverlay) {
+                    var rect = unmuteOverlay.getBoundingClientRect();
+                    if (rect.width > 4 && rect.height > 4 && window.__karaokeUnmuteTaps < 3) {
+                      window.__karaokeUnmuteTaps++;
+                      window.unmuteKaraoke(true);
+                    }
+                  }
 
                   var v = document.querySelector('video');
                   if (!v) return;
                   var isAd = !!document.querySelector('.ad-showing, .ad-interrupting');
+
+                  if (v.muted && !isAd) {
+                    v.muted = false;
+                    v.volume = 1.0;
+                    var mp = document.getElementById('movie_player');
+                    if (mp && typeof mp.unMute === 'function') {
+                      try { mp.unMute(); mp.setVolume(100); } catch(e) {}
+                    }
+                  }
 
                   if (!v.dataset.karaokeHooked) {
                     v.dataset.karaokeHooked = '1';
@@ -1139,9 +1246,10 @@ class MainActivity : AppCompatActivity() {
                   if (autoPlayAttempts < 6 && v.paused && !isAd) {
                     autoPlayAttempts++;
                     v.muted = false;
+                    v.volume = 1.0;
                     v.play().catch(function(){});
                   }
-                }, 550);
+                }, 450);
               } catch (err) {}
             })();
         """.trimIndent()
@@ -1211,8 +1319,15 @@ class MainActivity : AppCompatActivity() {
                   if (player.getPlayerState() === YT.PlayerState.PLAYING) {
                     player.pauseVideo();
                   } else {
+                    if (player.unMute) player.unMute();
+                    if (player.setVolume) player.setVolume(100);
                     player.playVideo();
                   }
+                };
+                window.unmuteKaraoke = function() {
+                  if (!player) return;
+                  if (player.unMute) player.unMute();
+                  if (player.setVolume) player.setVolume(100);
                 };
                 window.replayKaraoke = function() {
                   if (!player || !player.seekTo) return;
@@ -1253,6 +1368,13 @@ class MainActivity : AppCompatActivity() {
                 isPlaying = playing
             }
             runOnUiThread { refreshUi() }
+        }
+
+        @JavascriptInterface
+        fun tapWebView(xRatio: Float, yRatio: Float) {
+            runOnUiThread {
+                dispatchTrustedWebViewTap(xRatio, yRatio)
+            }
         }
 
         @JavascriptInterface
@@ -2033,6 +2155,16 @@ class MainActivity : AppCompatActivity() {
             </body>
             </html>
         """.trimIndent()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        playerWebView.onResume()
+    }
+
+    override fun onPause() {
+        playerWebView.onPause()
+        super.onPause()
     }
 
     override fun onDestroy() {
