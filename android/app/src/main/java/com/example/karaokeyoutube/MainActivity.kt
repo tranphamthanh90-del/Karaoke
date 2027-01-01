@@ -13,6 +13,7 @@ import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.Outline
 import android.graphics.Typeface
+import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.StateListDrawable
 import android.os.Build
@@ -24,6 +25,7 @@ import android.text.TextUtils
 import android.util.LruCache
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
@@ -58,10 +60,14 @@ import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import com.google.zxing.BarcodeFormat
+import com.google.zxing.EncodeHintType
+import com.google.zxing.qrcode.QRCodeWriter
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
+import java.io.InputStream
 import java.io.OutputStream
 import java.net.HttpURLConnection
 import java.net.Inet4Address
@@ -81,7 +87,7 @@ import java.util.regex.Pattern
 class MainActivity : AppCompatActivity() {
 
     companion object {
-        private const val APP_VERSION = "2.0"
+        private const val APP_VERSION = "2.1"
         private const val DEFAULT_AUTHOR = "Trần Phạm Thành"
 
         private const val PREFS_NAME = "karaoke_youtube_prefs"
@@ -92,6 +98,7 @@ class MainActivity : AppCompatActivity() {
         private const val PREF_AUTO_KARAOKE = "auto_karaoke_suffix"
         private const val PREF_AUTO_NEXT = "auto_next_song"
         private const val PREF_KEEP_SCREEN_ON = "keep_screen_on"
+        private const val PREF_AUTO_MINI_SEARCH = "auto_mini_on_search"
         private const val PREF_YOUTUBE_API_KEY = "youtube_api_key"
 
         private const val PLAYER_MODE_DIRECT = "direct"
@@ -136,6 +143,26 @@ class MainActivity : AppCompatActivity() {
     }
 
     private enum class ActiveTab { SEARCH, QUEUE, FAVORITES }
+
+    /**
+     * 3-mode stage controller shared seamlessly across Android Box (TV) & Android Phone:
+     * - NORMAL: Split view (2-column on TV/Landscape, 16:9 top + list on Phone Portrait)
+     * - EXPANDED: Fullscreen TV / Phone stage with quick "Thu nhỏ tìm bài" bar
+     * - MINIMIZED: Live mini-player while singing so Search & Song List expand huge & clear
+     */
+    private enum class StageViewMode(val wireName: String) {
+        NORMAL("normal"),
+        EXPANDED("expanded"),
+        MINIMIZED("minimized");
+
+        companion object {
+            fun fromWire(value: String?): StageViewMode = when (value?.lowercase()?.trim()) {
+                "expanded", "fullscreen", "theater" -> EXPANDED
+                "minimized", "mini", "compact" -> MINIMIZED
+                else -> NORMAL
+            }
+        }
+    }
 
     private object YouTubeSearchHelper {
         private val urlPattern = Pattern.compile(
@@ -184,8 +211,8 @@ class MainActivity : AppCompatActivity() {
                 val target = URLEncoder.encode("https://www.youtube.com/watch?v=$videoId", "UTF-8")
                 val conn = (URL("https://www.youtube.com/oembed?url=$target&format=json").openConnection() as HttpURLConnection).apply {
                     requestMethod = "GET"
-                    connectTimeout = 7000
-                    readTimeout = 7000
+                    connectTimeout = 8000
+                    readTimeout = 8000
                     setRequestProperty("User-Agent", "Mozilla/5.0")
                 }
                 val code = conn.responseCode
@@ -218,28 +245,43 @@ class MainActivity : AppCompatActivity() {
                 trimmed
             }
 
+            // Tier 1: Optional user-provided YouTube Data API v3 Key
             val hasCustomKey = apiKey.isNotBlank() && apiKey != "DAN_YOUTUBE_API_KEY_CUA_BAN_VAO_DAY"
             if (hasCustomKey) {
                 try {
                     val apiResults = searchViaDataApi(finalQuery, apiKey)
                     if (apiResults.isNotEmpty()) return apiResults
                 } catch (_: Exception) {
-                    // Fallback to direct YouTube search below
+                    // Fallback below
                 }
             }
-            return searchDirectYouTube(finalQuery)
+
+            // Tier 2: Direct YouTube InnerTube JSON API (fast, no HTML consent walls — ideal for Android Box)
+            try {
+                val innerTubeResults = searchViaInnerTube(finalQuery)
+                if (innerTubeResults.isNotEmpty()) return innerTubeResults
+            } catch (_: Exception) {
+                // Fallback below
+            }
+
+            // Tier 3: Direct YouTube HTML search with consent cookie fallback
+            return try {
+                searchDirectYouTubeHtml(finalQuery)
+            } catch (_: Exception) {
+                emptyList()
+            }
         }
 
         private fun searchViaDataApi(finalQuery: String, apiKey: String): List<KaraokeSong> {
             val encodedQuery = URLEncoder.encode(finalQuery, "UTF-8")
             val endpoint = "https://www.googleapis.com/youtube/v3/search" +
-                "?part=snippet&type=video&videoEmbeddable=true&maxResults=15" +
+                "?part=snippet&type=video&maxResults=16" +
                 "&q=$encodedQuery&key=${URLEncoder.encode(apiKey, "UTF-8")}"
 
             val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
-                connectTimeout = 8000
-                readTimeout = 8000
+                connectTimeout = 9000
+                readTimeout = 9000
             }
             val code = conn.responseCode
             val body = readStreamText(conn)
@@ -266,7 +308,57 @@ class MainActivity : AppCompatActivity() {
             return out
         }
 
-        private fun searchDirectYouTube(finalQuery: String): List<KaraokeSong> {
+        private fun searchViaInnerTube(finalQuery: String): List<KaraokeSong> {
+            val endpoint = "https://www.youtube.com/youtubei/v1/search?prettyPrint=false"
+            val payload = JSONObject().apply {
+                put(
+                    "context",
+                    JSONObject().put(
+                        "client",
+                        JSONObject().apply {
+                            put("clientName", "WEB")
+                            put("clientVersion", "2.20250101.00.00")
+                            put("hl", "vi")
+                            put("gl", "VN")
+                        }
+                    )
+                )
+                put("query", finalQuery)
+            }.toString()
+
+            val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                doOutput = true
+                connectTimeout = 9000
+                readTimeout = 9000
+                setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+                setRequestProperty("Accept", "application/json")
+                setRequestProperty("Accept-Language", "vi-VN,vi;q=0.9,en;q=0.8")
+                setRequestProperty("Origin", "https://www.youtube.com")
+                setRequestProperty("Referer", "https://www.youtube.com/")
+                setRequestProperty(
+                    "User-Agent",
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+                )
+                setRequestProperty("Cookie", "SOCS=CAI; CONSENT=YES+cb")
+            }
+            conn.outputStream.use { os ->
+                os.write(payload.toByteArray(StandardCharsets.UTF_8))
+                os.flush()
+            }
+            val code = conn.responseCode
+            val body = readStreamText(conn)
+            conn.disconnect()
+            if (code !in 200..299 || body.isBlank()) return emptyList()
+
+            val root = JSONObject(body)
+            val results = mutableListOf<KaraokeSong>()
+            val seen = HashSet<String>()
+            collectVideoRenderers(root, results, seen)
+            return results
+        }
+
+        private fun searchDirectYouTubeHtml(finalQuery: String): List<KaraokeSong> {
             val encoded = URLEncoder.encode(finalQuery, "UTF-8")
             val endpoint = "https://www.youtube.com/results?search_query=$encoded&hl=vi&gl=VN"
             val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
@@ -278,6 +370,7 @@ class MainActivity : AppCompatActivity() {
                     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
                 )
                 setRequestProperty("Accept-Language", "vi-VN,vi;q=0.9,en;q=0.8")
+                setRequestProperty("Cookie", "SOCS=CAI; CONSENT=YES+cb")
             }
             val code = conn.responseCode
             val html = readStreamText(conn)
@@ -302,6 +395,7 @@ class MainActivity : AppCompatActivity() {
                 val idx = html.indexOf(marker)
                 if (idx == -1) continue
                 val start = idx + marker.length
+                if (start >= html.length || html[start] != '{') continue
                 var depth = 0
                 var inString = false
                 var escaped = false
@@ -332,6 +426,18 @@ class MainActivity : AppCompatActivity() {
             return null
         }
 
+        private fun readTextField(obj: JSONObject?): String {
+            if (obj == null) return ""
+            val simple = obj.optString("simpleText", "").trim()
+            if (simple.isNotEmpty()) return simple
+            val runs = obj.optJSONArray("runs") ?: return ""
+            return buildString {
+                for (i in 0 until runs.length()) {
+                    append(runs.optJSONObject(i)?.optString("text", "").orEmpty())
+                }
+            }.trim()
+        }
+
         private fun collectVideoRenderers(
             node: Any?,
             out: MutableList<KaraokeSong>,
@@ -347,28 +453,20 @@ class MainActivity : AppCompatActivity() {
                 }
                 is JSONObject -> {
                     val vr = node.optJSONObject("videoRenderer")
+                        ?: node.optJSONObject("compactVideoRenderer")
                     if (vr != null) {
                         val videoId = vr.optString("videoId", "")
                         if (idPattern.matcher(videoId).matches() && !seen.contains(videoId)) {
-                            val titleObj = vr.optJSONObject("title")
-                            val titleRuns = titleObj?.optJSONArray("runs")
-                            val title = buildString {
-                                if (titleRuns != null) {
-                                    for (i in 0 until titleRuns.length()) {
-                                        append(titleRuns.optJSONObject(i)?.optString("text", "").orEmpty())
-                                    }
-                                } else {
-                                    append(titleObj?.optString("simpleText", "").orEmpty())
-                                }
-                            }.trim()
+                            val title = readTextField(vr.optJSONObject("title"))
+                            val channel = readTextField(vr.optJSONObject("ownerText"))
+                                .ifBlank { readTextField(vr.optJSONObject("longBylineText")) }
+                                .ifBlank { readTextField(vr.optJSONObject("shortBylineText")) }
+                                .ifBlank { "YouTube" }
+                            val duration = readTextField(vr.optJSONObject("lengthText"))
 
-                            val ownerRuns = vr.optJSONObject("ownerText")?.optJSONArray("runs")
-                                ?: vr.optJSONObject("longBylineText")?.optJSONArray("runs")
-                            val channel = ownerRuns?.optJSONObject(0)?.optString("text", "YouTube")
-                                ?.ifBlank { "YouTube" } ?: "YouTube"
-                            val duration = vr.optJSONObject("lengthText")?.optString("simpleText", "").orEmpty()
-
-                            if (title.isNotEmpty() && duration.isNotEmpty()) {
+                            // Skip live-only streams (badges containing LIVE when no duration)
+                            val isLive = duration.isEmpty() && vr.toString().contains("BADGE_STYLE_TYPE_LIVE_NOW")
+                            if (title.isNotEmpty() && !isLive) {
                                 seen.add(videoId)
                                 out.add(
                                     KaraokeSong(
@@ -400,9 +498,11 @@ class MainActivity : AppCompatActivity() {
     // --- App Settings State ---
     private var authorName: String = DEFAULT_AUTHOR
     private var playerMode: String = PLAYER_MODE_DIRECT
+    private var orientationMode: String = ORIENTATION_AUTO
     private var autoKaraokeSuffix: Boolean = true
     private var autoNextSong: Boolean = true
     private var keepScreenOn: Boolean = true
+    private var autoMiniOnSearch: Boolean = false
     private var youtubeApiKey: String = ""
 
     // --- Runtime Player & Queue State ---
@@ -413,6 +513,7 @@ class MainActivity : AppCompatActivity() {
 
     private var currentSong: KaraokeSong? = null
     private var isPlaying = false
+    private var stageViewMode: StageViewMode = StageViewMode.NORMAL
     private var activeVideoLoadedInDirectMode = false
     private var iframeHtmlLoaded = false
     private var lastAutoEndedQueueId: String? = null
@@ -430,24 +531,34 @@ class MainActivity : AppCompatActivity() {
     // --- Views ---
     private lateinit var rootContainer: FrameLayout
     private lateinit var mainContentLayout: LinearLayout
+    private lateinit var topBar: LinearLayout
     private lateinit var bodyContainer: LinearLayout
     private lateinit var stagePane: LinearLayout
+    private lateinit var controlBar: LinearLayout
+    private lateinit var expandedOverlayBar: LinearLayout
     private lateinit var consolePane: LinearLayout
     private lateinit var fullscreenContainer: FrameLayout
     private var customView: View? = null
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
 
-    private var orientationMode: String = ORIENTATION_AUTO
-    private var theaterMode: Boolean = false
-
     private lateinit var authorSubtitleView: TextView
     private lateinit var rotateBtn: Button
-    private lateinit var theaterBtn: Button
     private lateinit var playerWebView: WebView
     private lateinit var nowPlayingTitleView: TextView
     private lateinit var nowPlayingSubView: TextView
     private lateinit var playPauseBtn: Button
     private lateinit var nextBtn: Button
+    private lateinit var minimizeBtn: Button
+    private lateinit var expandBtn: Button
+
+    // Expanded fullscreen overlay controls
+    private lateinit var overlayTitleView: TextView
+    private lateinit var overlayPlayBtn: Button
+    private lateinit var overlayNextBtn: Button
+
+    // Search & list controls
+    private lateinit var consoleMiniToggleBtn: Button
+    private lateinit var consoleExpandBtn: Button
     private lateinit var searchInput: EditText
     private lateinit var tabSearchBtn: Button
     private lateinit var tabQueueBtn: Button
@@ -501,19 +612,21 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun applyOrientationSetting() {
-        requestedOrientation = when (orientationMode) {
+        val target = when (orientationMode) {
             ORIENTATION_LANDSCAPE -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
             ORIENTATION_PORTRAIT -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
-            else -> ActivityInfo.SCREEN_ORIENTATION_FULL_USER
+            else -> if (isTelevisionDevice()) {
+                ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            } else {
+                ActivityInfo.SCREEN_ORIENTATION_FULL_USER
+            }
         }
+        runCatching { requestedOrientation = target }
     }
 
     private fun toggleOrientationMode() {
         val currentlyLand = isCurrentlyLandscape()
         orientationMode = if (currentlyLand) ORIENTATION_PORTRAIT else ORIENTATION_LANDSCAPE
-        if (orientationMode == ORIENTATION_PORTRAIT) {
-            theaterMode = false
-        }
         saveSettings()
         applyOrientationSetting()
         applyResponsiveLayout(orientationMode == ORIENTATION_LANDSCAPE)
@@ -525,22 +638,48 @@ class MainActivity : AppCompatActivity() {
         Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
     }
 
-    private fun toggleTheaterMode() {
-        theaterMode = !theaterMode
-        if (theaterMode && !isCurrentlyLandscape()) {
-            orientationMode = ORIENTATION_LANDSCAPE
-            saveSettings()
-            applyOrientationSetting()
+    private fun setStageViewMode(newMode: StageViewMode, showToast: Boolean = false) {
+        synchronized(stateLock) {
+            stageViewMode = newMode
         }
-        applyResponsiveLayout(isCurrentlyLandscape() || orientationMode == ORIENTATION_LANDSCAPE)
+        runOnUiThread {
+            applyResponsiveLayout(isCurrentlyLandscape())
+            if (newMode == StageViewMode.MINIMIZED) {
+                searchInput.requestFocus()
+            }
+            if (showToast) {
+                val msg = when (newMode) {
+                    StageViewMode.EXPANDED -> "Đã phóng to toàn màn hình"
+                    StageViewMode.MINIMIZED -> "Đã thu nhỏ video để tìm bài hát"
+                    StageViewMode.NORMAL -> "Đã chuyển chế độ chia đôi mặc định"
+                }
+                Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    private fun toggleMinimizeMode() {
+        val next = if (stageViewMode == StageViewMode.MINIMIZED) {
+            StageViewMode.NORMAL
+        } else {
+            StageViewMode.MINIMIZED
+        }
+        setStageViewMode(next, showToast = false)
+    }
+
+    private fun toggleExpandMode() {
+        val next = if (stageViewMode == StageViewMode.EXPANDED) {
+            StageViewMode.NORMAL
+        } else {
+            StageViewMode.EXPANDED
+        }
+        setStageViewMode(next, showToast = false)
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
-        val land = newConfig.orientation == Configuration.ORIENTATION_LANDSCAPE
-        if (!land) {
-            theaterMode = false
-        }
+        val land = newConfig.orientation == Configuration.ORIENTATION_LANDSCAPE ||
+            resources.displayMetrics.widthPixels > resources.displayMetrics.heightPixels
         applyResponsiveLayout(land)
     }
 
@@ -548,57 +687,154 @@ class MainActivity : AppCompatActivity() {
         if (!::bodyContainer.isInitialized) return
         val metrics = resources.displayMetrics
         val widthPx = metrics.widthPixels
+        val heightPx = metrics.heightPixels
+        val mode = synchronized(stateLock) { stageViewMode }
 
-        if (isLandscape) {
-            bodyContainer.orientation = LinearLayout.HORIZONTAL
-            if (theaterMode) {
+        rotateBtn.text = if (isLandscape) "Quay dọc" else "Quay ngang"
+
+        when (mode) {
+            StageViewMode.EXPANDED -> {
+                // Fullscreen singing mode on BOTH Android Box (TV) and Android Phone
+                topBar.visibility = View.GONE
                 consolePane.visibility = View.GONE
+                controlBar.visibility = View.GONE
+                expandedOverlayBar.visibility = View.VISIBLE
+
+                bodyContainer.orientation = if (isLandscape) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
+                stagePane.orientation = LinearLayout.VERTICAL
+                stagePane.setPadding(0, 0, 0, 0)
                 stagePane.layoutParams = LinearLayout.LayoutParams(
-                    0,
                     ViewGroup.LayoutParams.MATCH_PARENT,
-                    1f
+                    ViewGroup.LayoutParams.MATCH_PARENT
                 )
-            } else {
-                consolePane.visibility = View.VISIBLE
-                stagePane.layoutParams = LinearLayout.LayoutParams(
-                    0,
+                playerWebView.layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
-                    1.38f
-                )
-                consolePane.layoutParams = LinearLayout.LayoutParams(
                     0,
-                    ViewGroup.LayoutParams.MATCH_PARENT,
                     1f
                 )
             }
-            playerWebView.layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                0,
-                1f
-            )
-            rotateBtn.text = "Quay dọc"
-            theaterBtn.visibility = View.VISIBLE
-            theaterBtn.text = if (theaterMode) "Hiện bài hát" else "Phóng to TV"
-        } else {
-            bodyContainer.orientation = LinearLayout.VERTICAL
-            consolePane.visibility = View.VISIBLE
-            stagePane.layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            )
-            consolePane.layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                0,
-                1f
-            )
-            val portraitHeight = (widthPx * 9 / 16).coerceAtLeast(dp(200))
-            playerWebView.layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                portraitHeight
-            )
-            rotateBtn.text = "Quay ngang"
-            theaterBtn.visibility = View.GONE
+
+            StageViewMode.MINIMIZED -> {
+                // Mini-player while singing so Search & Song List expand huge & clear
+                topBar.visibility = View.VISIBLE
+                consolePane.visibility = View.VISIBLE
+                controlBar.visibility = View.VISIBLE
+                expandedOverlayBar.visibility = View.GONE
+
+                if (isLandscape) {
+                    // Android Box / TV Landscape: Compact 28% mini video column on left + Huge 72% search console on right
+                    bodyContainer.orientation = LinearLayout.HORIZONTAL
+                    stagePane.orientation = LinearLayout.VERTICAL
+                    stagePane.setPadding(dp(8), dp(6), dp(4), dp(6))
+                    stagePane.layoutParams = LinearLayout.LayoutParams(
+                        0,
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        0.40f
+                    )
+                    consolePane.layoutParams = LinearLayout.LayoutParams(
+                        0,
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        1.0f
+                    )
+                    val miniW = (widthPx * 0.28f).toInt().coerceAtLeast(dp(180))
+                    val miniH = (miniW * 9 / 16).coerceIn(dp(108), (heightPx * 0.36f).toInt().coerceAtLeast(dp(120)))
+                    playerWebView.layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        miniH
+                    )
+                    controlBar.layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    )
+                    nowPlayingSubView.visibility = View.GONE
+                } else {
+                    // Android Phone Portrait: Sleek top horizontal Mini-Player bar + 82% Search List below
+                    bodyContainer.orientation = LinearLayout.VERTICAL
+                    stagePane.orientation = LinearLayout.HORIZONTAL
+                    stagePane.gravity = Gravity.CENTER_VERTICAL
+                    stagePane.setPadding(dp(8), dp(6), dp(8), dp(6))
+                    stagePane.layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    )
+                    consolePane.layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        0,
+                        1f
+                    )
+                    playerWebView.layoutParams = LinearLayout.LayoutParams(dp(124), dp(70)).apply {
+                        marginEnd = dp(8)
+                    }
+                    controlBar.layoutParams = LinearLayout.LayoutParams(
+                        0,
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        1f
+                    )
+                    nowPlayingSubView.visibility = View.GONE
+                }
+            }
+
+            StageViewMode.NORMAL -> {
+                // Balanced Split View (Android Box 2-column / Phone stacked 16:9)
+                topBar.visibility = View.VISIBLE
+                consolePane.visibility = View.VISIBLE
+                controlBar.visibility = View.VISIBLE
+                expandedOverlayBar.visibility = View.GONE
+                nowPlayingSubView.visibility = View.VISIBLE
+                stagePane.orientation = LinearLayout.VERTICAL
+                stagePane.setPadding(0, 0, 0, 0)
+
+                if (isLandscape) {
+                    bodyContainer.orientation = LinearLayout.HORIZONTAL
+                    stagePane.layoutParams = LinearLayout.LayoutParams(
+                        0,
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        1.32f
+                    )
+                    consolePane.layoutParams = LinearLayout.LayoutParams(
+                        0,
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        1.0f
+                    )
+                    playerWebView.layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        0,
+                        1f
+                    )
+                    controlBar.layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    )
+                } else {
+                    bodyContainer.orientation = LinearLayout.VERTICAL
+                    stagePane.layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    )
+                    consolePane.layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        0,
+                        1f
+                    )
+                    val portraitHeight = (widthPx * 9 / 16).coerceIn(dp(185), (heightPx * 0.36f).toInt().coerceAtLeast(dp(195)))
+                    playerWebView.layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        portraitHeight
+                    )
+                    controlBar.layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    )
+                }
+            }
         }
+
+        // Sync zoom/mini labels clearly across both panes
+        minimizeBtn.text = if (mode == StageViewMode.MINIMIZED) "Chia đôi" else "Thu nhỏ tìm bài"
+        expandBtn.text = "Phóng to"
+        consoleMiniToggleBtn.text = if (mode == StageViewMode.MINIMIZED) "Mở rộng video" else "Thu nhỏ video"
+        consoleExpandBtn.text = "Phóng to TV"
+
         bodyContainer.requestLayout()
     }
 
@@ -612,6 +848,7 @@ class MainActivity : AppCompatActivity() {
         autoKaraokeSuffix = prefs.getBoolean(PREF_AUTO_KARAOKE, true)
         autoNextSong = prefs.getBoolean(PREF_AUTO_NEXT, true)
         keepScreenOn = prefs.getBoolean(PREF_KEEP_SCREEN_ON, true)
+        autoMiniOnSearch = prefs.getBoolean(PREF_AUTO_MINI_SEARCH, false)
         youtubeApiKey = prefs.getString(PREF_YOUTUBE_API_KEY, "")?.trim().orEmpty()
     }
 
@@ -624,6 +861,7 @@ class MainActivity : AppCompatActivity() {
             .putBoolean(PREF_AUTO_KARAOKE, autoKaraokeSuffix)
             .putBoolean(PREF_AUTO_NEXT, autoNextSong)
             .putBoolean(PREF_KEEP_SCREEN_ON, keepScreenOn)
+            .putBoolean(PREF_AUTO_MINI_SEARCH, autoMiniOnSearch)
             .putString(PREF_YOUTUBE_API_KEY, youtubeApiKey)
             .apply()
     }
@@ -661,8 +899,25 @@ class MainActivity : AppCompatActivity() {
                 roundedBg(fillHex, radiusDp, "#FBBF24", 2)
             )
             addState(
+                intArrayOf(android.R.attr.state_pressed),
+                roundedBg(fillHex, radiusDp, "#F59E0B", 2)
+            )
+            addState(
                 intArrayOf(),
                 roundedBg(fillHex, radiusDp)
+            )
+        }
+    }
+
+    private fun focusableInputBg(fillHex: String = "#13161E", radiusDp: Int = 10): StateListDrawable {
+        return StateListDrawable().apply {
+            addState(
+                intArrayOf(android.R.attr.state_focused),
+                roundedBg(fillHex, radiusDp, "#F59E0B", 2)
+            )
+            addState(
+                intArrayOf(),
+                roundedBg(fillHex, radiusDp, "#2A3040", 1)
             )
         }
     }
@@ -710,11 +965,12 @@ class MainActivity : AppCompatActivity() {
             insets
         }
 
-        // 1. Header Bar with Author & Version 2.0 + Rotate (Android Box) + Settings + Remote Wi-Fi
-        val topBar = LinearLayout(this).apply {
+        // 1. Header Bar
+        topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(12), dp(8), dp(12), dp(6))
+            setPadding(dp(12), dp(7), dp(12), dp(5))
+            setBackgroundColor(Color.parseColor("#0B0D12"))
         }
 
         val brandBlock = LinearLayout(this).apply {
@@ -726,7 +982,7 @@ class MainActivity : AppCompatActivity() {
         val brandTitle = TextView(this).apply {
             text = "Karaoke YouTube"
             setTextColor(Color.parseColor("#F4F5F7"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
             typeface = Typeface.DEFAULT_BOLD
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
@@ -765,7 +1021,7 @@ class MainActivity : AppCompatActivity() {
         topBar.addView(remoteBtn)
         mainContentLayout.addView(topBar)
 
-        // Responsive Body Container (Vertical on Phone Portrait, 2-Column Split on Android Box / Landscape)
+        // Responsive Body Container
         bodyContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(
@@ -786,9 +1042,9 @@ class MainActivity : AppCompatActivity() {
         bodyContainer.addView(consolePane)
         mainContentLayout.addView(bodyContainer)
 
-        // 2. YouTube WebView Stage (Exact 16:9 ratio + Hardware Layer for crisp video decoding)
+        // 2. YouTube WebView Stage (Android Box + Phone compatible API 21+)
         val screenWidth = resources.displayMetrics.widthPixels
-        val playerHeight = (screenWidth * 9 / 16).coerceAtLeast(dp(200))
+        val playerHeight = (screenWidth * 9 / 16).coerceAtLeast(dp(190))
         playerWebView = WebView(this).apply {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, playerHeight)
             setBackgroundColor(Color.BLACK)
@@ -797,13 +1053,16 @@ class MainActivity : AppCompatActivity() {
             isHorizontalScrollBarEnabled = false
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
+            settings.databaseEnabled = true
             settings.mediaPlaybackRequiresUserGesture = false
             settings.useWideViewPort = true
             settings.loadWithOverviewMode = true
             settings.cacheMode = WebSettings.LOAD_DEFAULT
             settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+            settings.javaScriptCanOpenWindowsAutomatically = false
+            settings.setSupportMultipleWindows(false)
             settings.userAgentString =
-                "Mozilla/5.0 (Linux; Android 14; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
+                "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
             addJavascriptInterface(PlayerJsBridge(), "AndroidBridge")
             webViewClient = object : WebViewClient() {
                 override fun shouldOverrideUrlLoading(
@@ -811,19 +1070,14 @@ class MainActivity : AppCompatActivity() {
                     request: WebResourceRequest?
                 ): Boolean {
                     val uri = request?.url ?: return false
-                    val scheme = uri.scheme?.lowercase().orEmpty()
-                    if (scheme != "http" && scheme != "https") {
-                        // Block intent:// or vnd.youtube:// jumps out of app
-                        return true
-                    }
-                    val host = uri.host?.lowercase().orEmpty()
-                    val isAllowed = host.endsWith("youtube.com") ||
-                        host.endsWith("youtu.be") ||
-                        host.endsWith("google.com") ||
-                        host.endsWith("googlevideo.com") ||
-                        host.endsWith("ytimg.com") ||
-                        host == "com.example.karaokeyoutube"
-                    return !isAllowed
+                    return shouldBlockUrl(uri.scheme, uri.host)
+                }
+
+                @Deprecated("Compatibility for Android 5/6 Android Boxes")
+                override fun shouldOverrideUrlLoading(view: WebView?, url: String?): Boolean {
+                    if (url.isNullOrBlank()) return false
+                    val parsed = runCatching { android.net.Uri.parse(url) }.getOrNull() ?: return false
+                    return shouldBlockUrl(parsed.scheme, parsed.host)
                 }
 
                 override fun onPageFinished(view: WebView?, url: String?) {
@@ -862,7 +1116,7 @@ class MainActivity : AppCompatActivity() {
                         )
                     )
                     fullscreenContainer.visibility = View.VISIBLE
-                    requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                    runCatching { requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE }
                 }
 
                 override fun onHideCustomView() {
@@ -870,29 +1124,31 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
-        CookieManager.getInstance().setAcceptCookie(true)
-        CookieManager.getInstance().setAcceptThirdPartyCookies(playerWebView, true)
+        runCatching {
+            CookieManager.getInstance().setAcceptCookie(true)
+            CookieManager.getInstance().setAcceptThirdPartyCookies(playerWebView, true)
+        }
         stagePane.addView(playerWebView)
 
-        // 3. Now Playing & Transport Controls
-        val controlBar = LinearLayout(this).apply {
+        // 3. Now Playing & Transport Controls (Visible in NORMAL & MINIMIZED)
+        controlBar = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.parseColor("#13161E"))
-            setPadding(dp(12), dp(10), dp(12), dp(10))
+            setPadding(dp(10), dp(8), dp(10), dp(8))
         }
 
         nowPlayingTitleView = TextView(this).apply {
             text = "Chưa phát bài hát nào"
             setTextColor(Color.parseColor("#FFFFFF"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
             typeface = Typeface.DEFAULT_BOLD
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
         }
         nowPlayingSubView = TextView(this).apply {
-            text = "Chọn bài hát bên dưới hoặc tìm theo tên / giọng nói / link YouTube"
+            text = "Chọn bài hát hoặc tìm theo tên / giọng nói / link YouTube"
             setTextColor(Color.parseColor("#9CA3AF"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
         }
@@ -902,23 +1158,25 @@ class MainActivity : AppCompatActivity() {
         val transportRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(8), 0, 0)
+            setPadding(0, dp(6), 0, 0)
         }
-        playPauseBtn = makeActionButton("Phát / Dừng", "#F59E0B", "#0B0D12", 11).apply {
+        playPauseBtn = makeActionButton("Phát / Dừng", "#F59E0B", "#0B0D12", 10).apply {
             setOnClickListener { togglePlayback() }
         }
-        val unmuteBtn = makeActionButton("Bật tiếng", "#1E2433", "#FBBF24", 10).apply {
+        val unmuteBtn = makeActionButton("Bật tiếng", "#1E2433", "#FBBF24", 9).apply {
             setOnClickListener { unmutePlayback() }
         }
-        val replayBtn = makeActionButton("Hát lại", "#1E2433", "#E5E7EB", 10).apply {
+        val replayBtn = makeActionButton("Hát lại", "#1E2433", "#E5E7EB", 9).apply {
             setOnClickListener { replayCurrentSong() }
         }
-        nextBtn = makeActionButton("Qua bài (0)", "#1E2433", "#E5E7EB", 10).apply {
+        nextBtn = makeActionButton("Qua bài (0)", "#1E2433", "#E5E7EB", 9).apply {
             setOnClickListener { playNextFromQueue() }
         }
-        theaterBtn = makeActionButton("Phóng to TV", "#1E2433", "#93C5FD", 10).apply {
-            visibility = View.GONE
-            setOnClickListener { toggleTheaterMode() }
+        minimizeBtn = makeActionButton("Thu nhỏ tìm bài", "#1A2E25", "#6EE7B7", 9).apply {
+            setOnClickListener { toggleMinimizeMode() }
+        }
+        expandBtn = makeActionButton("Phóng to", "#1B2845", "#93C5FD", 9).apply {
+            setOnClickListener { toggleExpandMode() }
         }
         val clearBtn = makeActionButton("Xóa chờ", "#2A1B22", "#FDA4AF", 9).apply {
             setOnClickListener { clearQueue() }
@@ -927,14 +1185,16 @@ class MainActivity : AppCompatActivity() {
         val btnMargin = LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT,
             ViewGroup.LayoutParams.WRAP_CONTENT
-        ).apply { marginEnd = dp(6) }
+        ).apply { marginEnd = dp(5) }
 
         transportRow.addView(playPauseBtn, LinearLayout.LayoutParams(btnMargin))
         transportRow.addView(unmuteBtn, LinearLayout.LayoutParams(btnMargin))
         transportRow.addView(replayBtn, LinearLayout.LayoutParams(btnMargin))
         transportRow.addView(nextBtn, LinearLayout.LayoutParams(btnMargin))
-        transportRow.addView(theaterBtn, LinearLayout.LayoutParams(btnMargin))
+        transportRow.addView(minimizeBtn, LinearLayout.LayoutParams(btnMargin))
+        transportRow.addView(expandBtn, LinearLayout.LayoutParams(btnMargin))
         transportRow.addView(clearBtn)
+
         val transportScroll = HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false
             addView(transportRow)
@@ -942,26 +1202,133 @@ class MainActivity : AppCompatActivity() {
         controlBar.addView(transportScroll)
         stagePane.addView(controlBar)
 
-        // 4. Search Bar + Voice Search (Inside consolePane)
+        // 3b. Compact Fullscreen Bottom Bar (Visible ONLY in EXPANDED mode — lets user shrink to search while singing!)
+        expandedOverlayBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(Color.parseColor("#E60B0D12"))
+            setPadding(dp(12), dp(6), dp(12), dp(6))
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+        overlayTitleView = TextView(this).apply {
+            text = "Đang hát Karaoke"
+            setTextColor(Color.parseColor("#F4F5F7"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            typeface = Typeface.DEFAULT_BOLD
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(8)
+            }
+        }
+        val overlayBtnsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val overlayShrinkBtn = makeActionButton("Thu nhỏ tìm bài", "#F59E0B", "#0B0D12", 10).apply {
+            setOnClickListener { setStageViewMode(StageViewMode.MINIMIZED, showToast = false) }
+        }
+        val overlaySplitBtn = makeActionButton("Chia đôi", "#1E2433", "#93C5FD", 9).apply {
+            setOnClickListener { setStageViewMode(StageViewMode.NORMAL, showToast = false) }
+        }
+        overlayPlayBtn = makeActionButton("Tạm dừng", "#1E2433", "#F4F5F7", 9).apply {
+            setOnClickListener { togglePlayback() }
+        }
+        val overlayUnmuteBtn = makeActionButton("Bật tiếng", "#1E2433", "#FBBF24", 9).apply {
+            setOnClickListener { unmutePlayback() }
+        }
+        overlayNextBtn = makeActionButton("Qua bài (0)", "#1E2433", "#E5E7EB", 9).apply {
+            setOnClickListener { playNextFromQueue() }
+        }
+        overlayBtnsRow.addView(overlayShrinkBtn, LinearLayout.LayoutParams(btnMargin))
+        overlayBtnsRow.addView(overlaySplitBtn, LinearLayout.LayoutParams(btnMargin))
+        overlayBtnsRow.addView(overlayPlayBtn, LinearLayout.LayoutParams(btnMargin))
+        overlayBtnsRow.addView(overlayUnmuteBtn, LinearLayout.LayoutParams(btnMargin))
+        overlayBtnsRow.addView(overlayNextBtn)
+        val overlayBtnsScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            addView(overlayBtnsRow)
+        }
+        expandedOverlayBar.addView(overlayTitleView)
+        expandedOverlayBar.addView(overlayBtnsScroll)
+        stagePane.addView(expandedOverlayBar)
+
+        // 4. Console Quick Zoom/Minimize Toolbar + Search Bar (Always visible when searching on Android Box & Phone)
+        val consoleHeaderBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), dp(8), dp(12), dp(2))
+        }
+        val consoleHeading = TextView(this).apply {
+            text = "Tìm & Chọn bài hát"
+            setTextColor(Color.parseColor("#D1D5DB"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            typeface = Typeface.DEFAULT_BOLD
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        consoleMiniToggleBtn = makeActionButton("Thu nhỏ video", "#1A2E25", "#6EE7B7", 9).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { marginEnd = dp(5) }
+            setOnClickListener { toggleMinimizeMode() }
+        }
+        consoleExpandBtn = makeActionButton("Phóng to TV", "#1B2845", "#93C5FD", 9).apply {
+            setOnClickListener { toggleExpandMode() }
+        }
+        consoleHeaderBar.addView(consoleHeading)
+        consoleHeaderBar.addView(consoleMiniToggleBtn)
+        consoleHeaderBar.addView(consoleExpandBtn)
+        consolePane.addView(consoleHeaderBar)
+
         val searchRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(12), dp(10), dp(12), dp(6))
+            setPadding(dp(12), dp(6), dp(12), dp(6))
         }
         searchInput = EditText(this).apply {
             hint = "Nhập tên bài hát hoặc dán link YouTube..."
             setHintTextColor(Color.parseColor("#6B7280"))
             setTextColor(Color.parseColor("#F4F5F7"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-            background = roundedBg("#13161E", 10, "#2A3040")
-            setPadding(dp(12), dp(10), dp(12), dp(10))
+            background = focusableInputBg("#13161E", 10)
+            setPadding(dp(12), dp(9), dp(12), dp(9))
             isSingleLine = true
-            imeOptions = EditorInfo.IME_ACTION_SEARCH
+            isFocusable = true
+            isFocusableInTouchMode = true
+            imeOptions = EditorInfo.IME_ACTION_SEARCH or EditorInfo.IME_FLAG_NO_EXTRACT_UI
             layoutParams = LinearLayout.LayoutParams(0, dp(44), 1f).apply {
-                marginEnd = dp(8)
+                marginEnd = dp(6)
             }
-            setOnEditorActionListener { _, actionId, _ ->
-                if (actionId == EditorInfo.IME_ACTION_SEARCH) {
+            setOnFocusChangeListener { _, hasFocus ->
+                if (hasFocus && autoMiniOnSearch && currentSong != null && stageViewMode == StageViewMode.NORMAL) {
+                    setStageViewMode(StageViewMode.MINIMIZED, showToast = false)
+                }
+            }
+            setOnEditorActionListener { _, actionId, event ->
+                val isSearchAction = actionId == EditorInfo.IME_ACTION_SEARCH ||
+                    actionId == EditorInfo.IME_ACTION_DONE ||
+                    actionId == EditorInfo.IME_ACTION_GO ||
+                    actionId == EditorInfo.IME_ACTION_SEND ||
+                    actionId == EditorInfo.IME_NULL ||
+                    (event != null && event.action == KeyEvent.ACTION_DOWN &&
+                        (event.keyCode == KeyEvent.KEYCODE_ENTER || event.keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER))
+                if (isSearchAction) {
+                    performSearch(text.toString())
+                    hideKeyboard()
+                    true
+                } else {
+                    false
+                }
+            }
+            setOnKeyListener { _, keyCode, event ->
+                if (event.action == KeyEvent.ACTION_DOWN &&
+                    (keyCode == KeyEvent.KEYCODE_ENTER || keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER)
+                ) {
                     performSearch(text.toString())
                     hideKeyboard()
                     true
@@ -970,9 +1337,9 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
-        val voiceBtn = makeActionButton("Mic", "#1E2433", "#F59E0B", 12).apply {
+        val voiceBtn = makeActionButton("Mic", "#1E2433", "#F59E0B", 11).apply {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(44)).apply {
-                marginEnd = dp(6)
+                marginEnd = dp(5)
             }
             setOnClickListener { startVoiceSearch() }
         }
@@ -991,7 +1358,7 @@ class MainActivity : AppCompatActivity() {
         // 5. Tabs Row
         val tabsRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(dp(12), dp(4), dp(12), dp(6))
+            setPadding(dp(12), dp(2), dp(12), dp(6))
         }
         val tabParams = LinearLayout.LayoutParams(0, dp(38), 1f).apply {
             marginEnd = dp(6)
@@ -1016,17 +1383,19 @@ class MainActivity : AppCompatActivity() {
         // 6. Status line
         statusTextView = TextView(this).apply {
             text = ""
-            setTextColor(Color.parseColor("#9CA3AF"))
+            setTextColor(Color.parseColor("#FBBF24"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             setPadding(dp(14), dp(2), dp(14), dp(4))
             visibility = View.GONE
         }
         consolePane.addView(statusTextView)
 
-        // 7. Song ListView (with Thumbnail Images)
+        // 7. Song ListView (D-Pad friendly for Android Box remote!)
         songAdapter = SongListAdapter()
         songListView = ListView(this).apply {
             adapter = songAdapter
+            itemsCanFocus = true
+            descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
             divider = GradientDrawable().apply {
                 setColor(Color.parseColor("#1D2230"))
                 setSize(ViewGroup.LayoutParams.MATCH_PARENT, dp(1))
@@ -1056,14 +1425,30 @@ class MainActivity : AppCompatActivity() {
         setContentView(rootContainer)
     }
 
+    private fun shouldBlockUrl(rawScheme: String?, rawHost: String?): Boolean {
+        val scheme = rawScheme?.lowercase().orEmpty()
+        if (scheme != "http" && scheme != "https") {
+            return true
+        }
+        val host = rawHost?.lowercase().orEmpty()
+        val isAllowed = host.endsWith("youtube.com") ||
+            host.endsWith("youtu.be") ||
+            host.endsWith("google.com") ||
+            host.endsWith("googlevideo.com") ||
+            host.endsWith("ytimg.com") ||
+            host == "com.example.karaokeyoutube"
+        return !isAllowed
+    }
+
     private fun setupBackHandler() {
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
                 if (customView != null) {
                     exitVideoFullscreen()
-                } else if (theaterMode) {
-                    theaterMode = false
-                    applyResponsiveLayout(isCurrentlyLandscape())
+                } else if (stageViewMode == StageViewMode.EXPANDED) {
+                    setStageViewMode(StageViewMode.NORMAL, showToast = false)
+                } else if (stageViewMode == StageViewMode.MINIMIZED) {
+                    setStageViewMode(StageViewMode.NORMAL, showToast = false)
                 } else {
                     isEnabled = false
                     onBackPressedDispatcher.onBackPressed()
@@ -1095,7 +1480,7 @@ class MainActivity : AppCompatActivity() {
         try {
             voiceLauncher.launch(intent)
         } catch (_: ActivityNotFoundException) {
-            Toast.makeText(this, "Thiết bị chưa hỗ trợ nhận diện giọng nói.", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "Thiết bị chưa cài nhận diện giọng nói (Google Voice).", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -1128,12 +1513,15 @@ class MainActivity : AppCompatActivity() {
                     searchResults.addAll(found)
                 }
                 if (found.isEmpty()) {
-                    statusTextView.text = "Không tìm thấy kết quả. Bạn có thể dán trực tiếp link YouTube."
+                    statusTextView.text = "Không tìm thấy bài phù hợp. Kiểm tra mạng hoặc dán trực tiếp link YouTube."
                     statusTextView.visibility = View.VISIBLE
                 } else {
                     statusTextView.visibility = View.GONE
                 }
                 refreshUi()
+                if (found.isNotEmpty()) {
+                    songListView.setSelection(0)
+                }
             }
         }
     }
@@ -1273,11 +1661,6 @@ class MainActivity : AppCompatActivity() {
         upEvent.recycle()
     }
 
-    /**
-     * Loads a YouTube video using either:
-     * 1) Direct Mobile YouTube player (m.youtube.com/watch?v=...) — avoids Error 152-4 and preserves native video surface.
-     * 2) Fixed IFrame Embed player (with valid app origin https://com.example.karaokeyoutube) + auto-fallback to Direct mode on Error 152/153/150/101.
-     */
     private fun loadVideoIntoPlayer(videoId: String, forceDirect: Boolean) {
         val safeId = videoId.replace(Regex("[^A-Za-z0-9_-]"), "")
         if (safeId.isBlank()) return
@@ -1308,13 +1691,16 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    /**
+     * Pure ES5-safe controller injected into m.youtube.com so even older Android Box WebViews work smoothly.
+     */
     private fun injectDirectYouTubeController(queueId: String) {
         val safeQid = queueId.replace("'", "")
         val script = """
             (function() {
               try {
                 var oldStyle = document.getElementById('karaoke-stage-css');
-                if (oldStyle) oldStyle.remove();
+                if (oldStyle && oldStyle.parentNode) oldStyle.parentNode.removeChild(oldStyle);
                 var st = document.createElement('style');
                 st.id = 'karaoke-stage-css';
                 st.textContent =
@@ -1331,6 +1717,15 @@ class MainActivity : AppCompatActivity() {
                 window.__karaokeQid = '$safeQid';
                 window.__karaokeEndedSent = false;
                 window.__karaokeUnmuteTaps = 0;
+
+                function safePlay(v) {
+                  try {
+                    var p = v.play();
+                    if (p && typeof p.catch === 'function') {
+                      p.catch(function(){});
+                    }
+                  } catch (e) {}
+                }
 
                 window.unmuteKaraoke = function(allowTap) {
                   try {
@@ -1365,7 +1760,7 @@ class MainActivity : AppCompatActivity() {
                   if (v.paused) {
                     v.muted = false;
                     v.volume = 1.0;
-                    v.play().catch(function(){});
+                    safePlay(v);
                   } else {
                     v.pause();
                   }
@@ -1376,7 +1771,7 @@ class MainActivity : AppCompatActivity() {
                   v.currentTime = 0;
                   v.muted = false;
                   v.volume = 1.0;
-                  v.play().catch(function(){});
+                  safePlay(v);
                 };
                 window.stopKaraoke = function() {
                   var v = document.querySelector('video');
@@ -1391,7 +1786,6 @@ class MainActivity : AppCompatActivity() {
                   var skipBtn = document.querySelector('.ytp-skip-ad-button, .ytp-ad-skip-button, .ytp-ad-skip-button-modern');
                   if (skipBtn) { try { skipBtn.click(); } catch(e) {} }
 
-                  // Auto-unmute whenever YouTube displays the "Nhấn để bật tiếng" overlay or mutes the video
                   var unmuteOverlay = document.querySelector('.ytp-unmute, button.ytp-unmute');
                   if (unmuteOverlay) {
                     var rect = unmuteOverlay.getBoundingClientRect();
@@ -1414,8 +1808,8 @@ class MainActivity : AppCompatActivity() {
                     }
                   }
 
-                  if (!v.dataset.karaokeHooked) {
-                    v.dataset.karaokeHooked = '1';
+                  if (!v.getAttribute('data-karaoke-hooked')) {
+                    v.setAttribute('data-karaoke-hooked', '1');
                     v.addEventListener('play', function() { AndroidBridge.onStateChanged(true); });
                     v.addEventListener('pause', function() { AndroidBridge.onStateChanged(false); });
                     v.addEventListener('ended', function() {
@@ -1431,7 +1825,7 @@ class MainActivity : AppCompatActivity() {
                     autoPlayAttempts++;
                     v.muted = false;
                     v.volume = 1.0;
-                    v.play().catch(function(){});
+                    safePlay(v);
                   }
                 }, 450);
               } catch (err) {}
@@ -1568,7 +1962,7 @@ class MainActivity : AppCompatActivity() {
                 if (!activeVideoLoadedInDirectMode && !fallbackVideoId.isNullOrBlank()) {
                     Toast.makeText(
                         this@MainActivity,
-                        "Tự động chuyển sang trình phát YouTube trực tiếp để tránh lỗi $code...",
+                        "Tự động chuyển sang YouTube trực tiếp để tránh lỗi $code...",
                         Toast.LENGTH_SHORT
                     ).show()
                     loadVideoIntoPlayer(fallbackVideoId, forceDirect = true)
@@ -1583,14 +1977,48 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // --- Settings Dialog (v1.1) ---
+    // --- Unified Dark Settings Dialog (Identical & clean on Android Phone AND Android Box TV) ---
 
     private fun showSettingsDialog() {
-        val scroll = ScrollView(this)
+        val rootCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundedBg("#13161E", 14, "#2A3040", 1)
+        }
+
+        // Fixed Header
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#0F1219"))
+            setPadding(dp(18), dp(14), dp(18), dp(12))
+        }
+        val titleTv = TextView(this).apply {
+            text = "Cài đặt ứng dụng (v$APP_VERSION)"
+            setTextColor(Color.parseColor("#FFFFFF"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
+            typeface = Typeface.DEFAULT_BOLD
+        }
+        val subTv = TextView(this).apply {
+            text = "Tác giả: $authorName · Hỗ trợ Điện thoại & Android Box"
+            setTextColor(Color.parseColor("#9CA3AF"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setPadding(0, dp(2), 0, 0)
+        }
+        header.addView(titleTv)
+        header.addView(subTv)
+        rootCard.addView(header)
+
+        // Scrollable Body
+        val maxBodyHeight = (resources.displayMetrics.heightPixels * 0.62f).toInt().coerceAtLeast(dp(240))
+        val scroll = ScrollView(this).apply {
+            isFadeScrollbars = false
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(18), dp(14), dp(18), dp(10))
-            setBackgroundColor(Color.parseColor("#13161E"))
+            setPadding(dp(18), dp(12), dp(18), dp(14))
         }
         scroll.addView(container)
 
@@ -1605,32 +2033,21 @@ class MainActivity : AppCompatActivity() {
             container.addView(tv)
         }
 
-        val infoText = TextView(this).apply {
-            text = "Karaoke YouTube · Phiên bản $APP_VERSION\nTác giả: $authorName"
-            setTextColor(Color.parseColor("#E5E7EB"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
-            setPadding(dp(12), dp(10), dp(12), dp(10))
-            background = roundedBg("#0B0D12", 10, "#252B3B")
-        }
-        container.addView(infoText)
-
-        addSectionLabel("Tên tác giả / Chủ phòng hát")
+        addSectionLabel("Tên tác giả / Chủ phòng hát", 2)
         val authorInput = EditText(this).apply {
             setText(authorName)
             hint = "Nhập tên tác giả..."
             setHintTextColor(Color.parseColor("#6B7280"))
             setTextColor(Color.parseColor("#F4F5F7"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-            background = roundedBg("#0B0D12", 8, "#2A3040")
-            setPadding(dp(10), dp(8), dp(10), dp(8))
+            background = focusableInputBg("#0B0D12", 8)
+            setPadding(dp(10), dp(9), dp(10), dp(9))
             isSingleLine = true
         }
         container.addView(authorInput)
 
         addSectionLabel("Chế độ xoay màn hình (Điện thoại / Android Box)")
-        val orientGroup = RadioGroup(this).apply {
-            orientation = RadioGroup.VERTICAL
-        }
+        val orientGroup = RadioGroup(this).apply { orientation = RadioGroup.VERTICAL }
         val rbOrientAuto = RadioButton(this).apply {
             id = View.generateViewId()
             text = "Tự động xoay theo thiết bị"
@@ -1662,9 +2079,7 @@ class MainActivity : AppCompatActivity() {
         container.addView(orientGroup)
 
         addSectionLabel("Chế độ phát video YouTube")
-        val modeGroup = RadioGroup(this).apply {
-            orientation = RadioGroup.VERTICAL
-        }
+        val modeGroup = RadioGroup(this).apply { orientation = RadioGroup.VERTICAL }
         val rbDirect = RadioButton(this).apply {
             id = View.generateViewId()
             text = "YouTube trực tiếp (Chống lỗi 152 - Khuyên dùng)"
@@ -1701,9 +2116,16 @@ class MainActivity : AppCompatActivity() {
             setTextColor(Color.parseColor("#F4F5F7"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
         }
+        val cbAutoMiniSearch = CheckBox(this).apply {
+            text = "Tự thu nhỏ video khi bấm vào ô tìm kiếm lúc đang hát"
+            isChecked = autoMiniOnSearch
+            setTextColor(Color.parseColor("#F4F5F7"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+        }
         container.addView(cbAutoKaraoke)
         container.addView(cbAutoNext)
         container.addView(cbKeepScreen)
+        container.addView(cbAutoMiniSearch)
 
         addSectionLabel("YouTube Data API v3 Key (Tùy chọn)")
         val apiKeyInput = EditText(this).apply {
@@ -1712,8 +2134,8 @@ class MainActivity : AppCompatActivity() {
             setHintTextColor(Color.parseColor("#6B7280"))
             setTextColor(Color.parseColor("#F4F5F7"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-            background = roundedBg("#0B0D12", 8, "#2A3040")
-            setPadding(dp(10), dp(8), dp(10), dp(8))
+            background = focusableInputBg("#0B0D12", 8)
+            setPadding(dp(10), dp(9), dp(10), dp(9))
             isSingleLine = true
         }
         container.addView(apiKeyInput)
@@ -1722,7 +2144,7 @@ class MainActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(14) }
+            ).apply { topMargin = dp(12) }
             setOnClickListener {
                 synchronized(stateLock) {
                     favorites.clear()
@@ -1734,10 +2156,36 @@ class MainActivity : AppCompatActivity() {
         }
         container.addView(clearFavBtn)
 
-        AlertDialog.Builder(this)
-            .setTitle("Cài đặt ứng dụng (v$APP_VERSION)")
-            .setView(scroll)
-            .setPositiveButton("Lưu cài đặt") { _, _ ->
+        val scrollWrapper = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, maxBodyHeight)
+            addView(scroll)
+        }
+        rootCard.addView(scrollWrapper)
+
+        // Fixed Dark Footer Bar (Never cut off on 16:9 TV screens!)
+        val footer = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END or Gravity.CENTER_VERTICAL
+            setBackgroundColor(Color.parseColor("#0F1219"))
+            setPadding(dp(16), dp(10), dp(16), dp(10))
+        }
+        val dialog = AlertDialog.Builder(this)
+            .setView(rootCard)
+            .create()
+
+        val closeBtn = makeActionButton("Đóng", "#1E2433", "#E5E7EB", 16).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                dp(40)
+            ).apply { marginEnd = dp(8) }
+            setOnClickListener { dialog.dismiss() }
+        }
+        val saveBtn = makeActionButton("Lưu cài đặt", "#F59E0B", "#0B0D12", 18).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                dp(40)
+            )
+            setOnClickListener {
                 val newAuthor = authorInput.text.toString().trim().ifEmpty { DEFAULT_AUTHOR }
                 val newOrient = when (orientGroup.checkedRadioButtonId) {
                     rbOrientLand.id -> ORIENTATION_LANDSCAPE
@@ -1753,13 +2201,11 @@ class MainActivity : AppCompatActivity() {
 
                 authorName = newAuthor
                 orientationMode = newOrient
-                if (orientationMode == ORIENTATION_PORTRAIT) {
-                    theaterMode = false
-                }
                 playerMode = newMode
                 autoKaraokeSuffix = cbAutoKaraoke.isChecked
                 autoNextSong = cbAutoNext.isChecked
                 keepScreenOn = cbKeepScreen.isChecked
+                autoMiniOnSearch = cbAutoMiniSearch.isChecked
                 youtubeApiKey = apiKeyInput.text.toString().trim()
 
                 saveSettings()
@@ -1778,10 +2224,20 @@ class MainActivity : AppCompatActivity() {
                         loadVideoIntoPlayer(curVid, forceDirect = false)
                     }
                 }
-                Toast.makeText(this, "Đã lưu cài đặt v$APP_VERSION", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this@MainActivity, "Đã lưu cài đặt v$APP_VERSION", Toast.LENGTH_SHORT).show()
+                dialog.dismiss()
             }
-            .setNegativeButton("Đóng", null)
-            .show()
+        }
+        footer.addView(closeBtn)
+        footer.addView(saveBtn)
+        rootCard.addView(footer)
+
+        dialog.show()
+        dialog.window?.apply {
+            setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+            val targetW = (resources.displayMetrics.widthPixels * 0.90f).toInt().coerceAtMost(dp(560))
+            setLayout(targetW, ViewGroup.LayoutParams.WRAP_CONTENT)
+        }
     }
 
     // --- Favorites Storage ---
@@ -1872,10 +2328,14 @@ class MainActivity : AppCompatActivity() {
         nowPlayingSubView.text = when {
             cur != null && nextTitle != null -> "${cur.channel} · Tiếp theo: $nextTitle"
             cur != null -> cur.channel
-            else -> "Chọn bài hát bên dưới hoặc tìm theo tên / giọng nói / link YouTube"
+            else -> "Chọn bài hát hoặc tìm theo tên / giọng nói / link YouTube"
         }
         playPauseBtn.text = if (playing) "Tạm dừng" else "Phát"
         nextBtn.text = "Qua bài ($queueSize)"
+
+        overlayTitleView.text = cur?.title ?: "Chưa phát bài hát nào"
+        overlayPlayBtn.text = if (playing) "Tạm dừng" else "Phát"
+        overlayNextBtn.text = "Qua bài ($queueSize)"
 
         styleTabButton(tabSearchBtn, activeTab == ActiveTab.SEARCH, "Tìm kiếm")
         styleTabButton(tabQueueBtn, activeTab == ActiveTab.QUEUE, "Hàng chờ ($queueSize)")
@@ -2013,7 +2473,7 @@ class MainActivity : AppCompatActivity() {
             topInfoRow.addView(thumbView)
             topInfoRow.addView(textCol)
 
-            // Bottom section: KTV Action Buttons
+            // Bottom section: KTV Action Buttons (D-Pad focusable on Android Box)
             val actionsRow = LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
@@ -2070,51 +2530,211 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // --- Built-in Wi-Fi Remote HTTP Server ---
+    // --- Built-in Wi-Fi / LAN Remote HTTP Server (Full Android Box + Phone 2-way Sync + QR Code) ---
 
-    private fun getLocalIpAddress(): String {
+    private fun getLocalIpAddresses(): List<String> {
+        val prioritized = mutableListOf<Pair<Int, String>>()
         try {
             val interfaces = Collections.list(NetworkInterface.getNetworkInterfaces())
             for (ni in interfaces) {
-                if (!ni.isUp || ni.isLoopback) continue
+                if (!ni.isUp || ni.isLoopback || ni.isVirtual) continue
+                val name = ni.name.lowercase()
+                if (name.startsWith("tun") || name.startsWith("tap") || name.startsWith("docker") ||
+                    name.startsWith("dummy") || name.startsWith("rmnet") || name.startsWith("ccmni") ||
+                    name.startsWith("p2p")
+                ) {
+                    continue
+                }
                 for (addr in Collections.list(ni.inetAddresses)) {
-                    if (!addr.isLoopbackAddress && addr is Inet4Address) {
-                        val ip = addr.hostAddress
-                        if (!ip.isNullOrBlank()) return ip
+                    if (!addr.isLoopbackAddress && !addr.isLinkLocalAddress && addr is Inet4Address) {
+                        val ip = addr.hostAddress ?: continue
+                        val score = when {
+                            name.startsWith("wlan") && ip.startsWith("192.168.") -> 1
+                            name.startsWith("eth") && ip.startsWith("192.168.") -> 2
+                            ip.startsWith("192.168.") -> 3
+                            name.startsWith("wlan") || name.startsWith("eth") -> 4
+                            ip.startsWith("10.") || ip.startsWith("172.") -> 5
+                            else -> 6
+                        }
+                        prioritized.add(score to ip)
                     }
                 }
             }
         } catch (_: Exception) {
             // Fallback below
         }
-        return "127.0.0.1"
+        val sorted = prioritized.sortedBy { it.first }.map { it.second }.distinct()
+        return if (sorted.isNotEmpty()) sorted else listOf("127.0.0.1")
+    }
+
+    private fun generateQrBitmap(content: String, sizePx: Int): Bitmap? {
+        return try {
+            val hints = mapOf(
+                EncodeHintType.MARGIN to 1,
+                EncodeHintType.CHARACTER_SET to "UTF-8"
+            )
+            val matrix = QRCodeWriter().encode(content, BarcodeFormat.QR_CODE, sizePx, sizePx, hints)
+            val pixels = IntArray(sizePx * sizePx)
+            for (y in 0 until sizePx) {
+                val offset = y * sizePx
+                for (x in 0 until sizePx) {
+                    pixels[offset + x] = if (matrix.get(x, y)) Color.BLACK else Color.WHITE
+                }
+            }
+            Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.RGB_565).apply {
+                setPixels(pixels, 0, sizePx, 0, 0, sizePx, sizePx)
+            }
+        } catch (_: Exception) {
+            null
+        }
     }
 
     private fun showRemoteInfoDialog() {
-        val url = "http://${getLocalIpAddress()}:$remotePort"
-        AlertDialog.Builder(this)
-            .setTitle("Remote Karaoke qua Wi-Fi")
-            .setMessage(
-                "Kết nối điện thoại khác cùng mạng Wi-Fi, sau đó mở trình duyệt và truy cập địa chỉ:\n\n$url\n\nBạn có thể tìm bài có hình ảnh, bấm Ưu tiên, Qua bài và Tạm dừng từ xa."
-            )
-            .setPositiveButton("Sao chép link") { _, _ ->
-                val clipboard = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
-                clipboard.setPrimaryClip(ClipData.newPlainText("Karaoke Remote URL", url))
-                Toast.makeText(this, "Đã sao chép: $url", Toast.LENGTH_SHORT).show()
+        if (!remoteServerRunning) {
+            startWifiRemoteServer()
+        }
+        val ips = getLocalIpAddresses()
+        val primaryUrl = "http://${ips.first()}:$remotePort"
+
+        val rootCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundedBg("#13161E", 14, "#2A3040", 1)
+            setPadding(dp(18), dp(16), dp(18), dp(14))
+        }
+
+        val titleTv = TextView(this).apply {
+            text = "Remote Karaoke qua Wi-Fi / LAN"
+            setTextColor(Color.parseColor("#FFFFFF"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
+            typeface = Typeface.DEFAULT_BOLD
+        }
+        val subTv = TextView(this).apply {
+            text = "Dùng điện thoại cùng mạng Wi-Fi/LAN quét mã QR hoặc mở đường dẫn bên dưới để chọn bài, ưu tiên, phóng to/thu nhỏ từ xa:"
+            setTextColor(Color.parseColor("#9CA3AF"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setPadding(0, dp(4), 0, dp(10))
+        }
+        rootCard.addView(titleTv)
+        rootCard.addView(subTv)
+
+        val contentRow = LinearLayout(this).apply {
+            orientation = if (isCurrentlyLandscape()) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL or Gravity.CENTER_VERTICAL
+        }
+
+        val qrSize = dp(168)
+        val qrBmp = generateQrBitmap(primaryUrl, qrSize)
+        if (qrBmp != null) {
+            val qrFrame = FrameLayout(this).apply {
+                background = roundedBg("#FFFFFF", 12)
+                setPadding(dp(8), dp(8), dp(8), dp(8))
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    if (isCurrentlyLandscape()) marginEnd = dp(14) else bottomMargin = dp(12)
+                }
             }
-            .setNegativeButton("Đóng", null)
-            .show()
+            val qrView = ImageView(this).apply {
+                setImageBitmap(qrBmp)
+                layoutParams = FrameLayout.LayoutParams(qrSize, qrSize)
+            }
+            qrFrame.addView(qrView)
+            contentRow.addView(qrFrame)
+        }
+
+        val infoCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = if (isCurrentlyLandscape()) {
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            } else {
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            }
+        }
+        val urlBox = TextView(this).apply {
+            text = primaryUrl
+            setTextColor(Color.parseColor("#FBBF24"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            background = roundedBg("#0B0D12", 10, "#F59E0B", 1)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+        }
+        infoCol.addView(urlBox)
+
+        if (ips.size > 1) {
+            val altUrls = ips.drop(1).joinToString("\n") { "http://$it:$remotePort" }
+            val altTv = TextView(this).apply {
+                text = "Địa chỉ mạng khác:\n$altUrls"
+                setTextColor(Color.parseColor("#9CA3AF"))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                setPadding(0, dp(8), 0, 0)
+            }
+            infoCol.addView(altTv)
+        }
+
+        val statusTv = TextView(this).apply {
+            text = if (remoteServerRunning) {
+                "Trạng thái: Đang hoạt động (Cổng $remotePort) · Đồng bộ 2 chiều tự động"
+            } else {
+                "Trạng thái: Đang khởi động lại máy chủ Remote..."
+            }
+            setTextColor(Color.parseColor("#6EE7B7"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setPadding(0, dp(8), 0, 0)
+        }
+        infoCol.addView(statusTv)
+        contentRow.addView(infoCol)
+        rootCard.addView(contentRow)
+
+        val dialog = AlertDialog.Builder(this)
+            .setView(rootCard)
+            .create()
+
+        val footer = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END or Gravity.CENTER_VERTICAL
+            setPadding(0, dp(14), 0, 0)
+        }
+        val copyBtn = makeActionButton("Sao chép link", "#F59E0B", "#0B0D12", 14).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                dp(40)
+            ).apply { marginEnd = dp(8) }
+            setOnClickListener {
+                val clipboard = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
+                clipboard.setPrimaryClip(ClipData.newPlainText("Karaoke Remote URL", primaryUrl))
+                Toast.makeText(this@MainActivity, "Đã sao chép: $primaryUrl", Toast.LENGTH_SHORT).show()
+            }
+        }
+        val closeBtn = makeActionButton("Đóng", "#1E2433", "#E5E7EB", 16).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                dp(40)
+            )
+            setOnClickListener { dialog.dismiss() }
+        }
+        footer.addView(copyBtn)
+        footer.addView(closeBtn)
+        rootCard.addView(footer)
+
+        dialog.show()
+        dialog.window?.apply {
+            setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+            val targetW = (resources.displayMetrics.widthPixels * 0.90f).toInt().coerceAtMost(dp(560))
+            setLayout(targetW, ViewGroup.LayoutParams.WRAP_CONTENT)
+        }
     }
 
     private fun startWifiRemoteServer() {
         if (remoteServerRunning) return
         remoteServerRunning = true
         executor.execute {
-            val ports = listOf(8088, 8089, 8090)
+            val ports = listOf(8088, 8089, 8090, 8091)
             var server: ServerSocket? = null
             for (p in ports) {
                 try {
-                    server = ServerSocket(p)
+                    server = ServerSocket(p).apply { reuseAddress = true }
                     remotePort = p
                     break
                 } catch (_: Exception) {
@@ -2138,92 +2758,157 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    /**
+     * Byte-accurate HTTP line & body reader (fixes UTF-8 Vietnamese JSON hangs on Android Box Remote).
+     */
+    private fun readHttpLine(input: InputStream): String? {
+        val out = ByteArrayOutputStream()
+        var anyRead = false
+        while (true) {
+            val b = input.read()
+            if (b == -1) {
+                return if (anyRead) out.toString("UTF-8") else null
+            }
+            anyRead = true
+            if (b == '\n'.code) break
+            if (b != '\r'.code) out.write(b)
+        }
+        return out.toString("UTF-8")
+    }
+
+    private fun readExactBytes(input: InputStream, count: Int): ByteArray {
+        val safeCount = count.coerceIn(0, 131072)
+        val buf = ByteArray(safeCount)
+        var offset = 0
+        while (offset < safeCount) {
+            val r = input.read(buf, offset, safeCount - offset)
+            if (r <= 0) break
+            offset += r
+        }
+        return if (offset == safeCount) buf else buf.copyOf(offset)
+    }
+
     private fun handleRemoteClient(socket: Socket) {
         socket.use { s ->
-            s.soTimeout = 10000
-            val reader = s.getInputStream().bufferedReader(StandardCharsets.UTF_8)
-            val requestLine = reader.readLine() ?: return
-            var contentLength = 0
-            while (true) {
-                val line = reader.readLine() ?: break
-                if (line.isEmpty()) break
-                if (line.startsWith("Content-Length:", ignoreCase = true)) {
-                    contentLength = line.substringAfter(":").trim().toIntOrNull() ?: 0
+            try {
+                s.soTimeout = 10000
+                val input = BufferedInputStream(s.getInputStream())
+                val requestLine = readHttpLine(input) ?: return
+                var contentLength = 0
+                while (true) {
+                    val line = readHttpLine(input) ?: break
+                    if (line.isEmpty()) break
+                    if (line.startsWith("Content-Length:", ignoreCase = true)) {
+                        contentLength = line.substringAfter(":").trim().toIntOrNull() ?: 0
+                    }
                 }
-            }
-            val parts = requestLine.split(" ")
-            val fullTarget = parts.getOrNull(1) ?: "/"
-            val path = fullTarget.substringBefore("?")
-            val queryParams = parseQueryParams(fullTarget.substringAfter("?", ""))
+                val parts = requestLine.split(" ")
+                val method = parts.getOrNull(0)?.uppercase() ?: "GET"
+                val fullTarget = parts.getOrNull(1) ?: "/"
+                val path = fullTarget.substringBefore("?")
+                val queryParams = parseQueryParams(fullTarget.substringAfter("?", ""))
 
-            val body = if (contentLength > 0) {
-                val chars = CharArray(contentLength.coerceAtMost(65536))
-                val read = reader.read(chars)
-                if (read > 0) String(chars, 0, read) else ""
-            } else {
-                ""
-            }
+                val out = s.getOutputStream()
+                if (method == "OPTIONS") {
+                    writeHttpResponse(out, 204, "text/plain; charset=utf-8", "")
+                    return
+                }
 
-            val out = s.getOutputStream()
-            when (path) {
-                "/" -> writeHttpResponse(out, 200, "text/html; charset=utf-8", buildRemoteWebUiHtml())
-                "/api/state" -> writeHttpResponse(out, 200, "application/json; charset=utf-8", buildStateJson())
-                "/api/search" -> {
-                    val q = queryParams["q"].orEmpty()
-                    val found = try {
-                        YouTubeSearchHelper.searchKaraoke(q, youtubeApiKey, autoKaraokeSuffix)
-                    } catch (_: Exception) {
-                        emptyList()
-                    }
-                    val arr = JSONArray()
-                    found.forEach { arr.put(it.toJson()) }
-                    val resp = JSONObject().put("results", arr).toString()
-                    writeHttpResponse(out, 200, "application/json; charset=utf-8", resp)
+                val body = if (contentLength > 0) {
+                    String(readExactBytes(input, contentLength), StandardCharsets.UTF_8)
+                } else {
+                    ""
                 }
-                "/api/add" -> {
-                    val json = runCatching { JSONObject(body) }.getOrNull()
-                    if (json != null) {
-                        val song = KaraokeSong.fromJson(json)
-                        val priority = json.optBoolean("isPriority", false)
-                        if (song.videoId.isNotBlank()) {
-                            enqueueSong(song, priority)
+
+                when (path) {
+                    "/" -> writeHttpResponse(out, 200, "text/html; charset=utf-8", buildRemoteWebUiHtml())
+                    "/api/state" -> writeHttpResponse(out, 200, "application/json; charset=utf-8", buildStateJson())
+                    "/api/search" -> {
+                        val q = queryParams["q"].orEmpty()
+                        val found = try {
+                            YouTubeSearchHelper.searchKaraoke(q, youtubeApiKey, autoKaraokeSuffix)
+                        } catch (_: Exception) {
+                            emptyList()
                         }
+                        val arr = JSONArray()
+                        found.forEach { arr.put(it.toJson()) }
+                        val resp = JSONObject().put("results", arr).toString()
+                        writeHttpResponse(out, 200, "application/json; charset=utf-8", resp)
                     }
-                    writeHttpResponse(out, 200, "application/json; charset=utf-8", buildStateJson())
-                }
-                "/api/play" -> {
-                    val json = runCatching { JSONObject(body) }.getOrNull()
-                    if (json != null) {
-                        val song = KaraokeSong.fromJson(json)
-                        if (song.videoId.isNotBlank()) {
-                            playSongNow(song)
+                    "/api/add" -> {
+                        val json = runCatching { JSONObject(body) }.getOrNull()
+                        if (json != null) {
+                            val song = KaraokeSong.fromJson(json)
+                            val priority = json.optBoolean("isPriority", false)
+                            if (song.videoId.isNotBlank()) {
+                                enqueueSong(song, priority)
+                            }
                         }
+                        writeHttpResponse(out, 200, "application/json; charset=utf-8", buildStateJson())
                     }
-                    writeHttpResponse(out, 200, "application/json; charset=utf-8", buildStateJson())
+                    "/api/play" -> {
+                        val json = runCatching { JSONObject(body) }.getOrNull()
+                        if (json != null) {
+                            val song = KaraokeSong.fromJson(json)
+                            if (song.videoId.isNotBlank()) {
+                                playSongNow(song)
+                            }
+                        }
+                        writeHttpResponse(out, 200, "application/json; charset=utf-8", buildStateJson())
+                    }
+                    "/api/favorite" -> {
+                        val json = runCatching { JSONObject(body) }.getOrNull()
+                        if (json != null) {
+                            val song = KaraokeSong.fromJson(json)
+                            if (song.videoId.isNotBlank()) {
+                                toggleFavorite(song)
+                            }
+                        }
+                        writeHttpResponse(out, 200, "application/json; charset=utf-8", buildStateJson())
+                    }
+                    "/api/prioritize" -> {
+                        val qid = queryParams["id"].orEmpty()
+                        if (qid.isNotBlank()) moveQueueItemToTop(qid)
+                        writeHttpResponse(out, 200, "application/json; charset=utf-8", buildStateJson())
+                    }
+                    "/api/remove" -> {
+                        val qid = queryParams["id"].orEmpty()
+                        if (qid.isNotBlank()) removeFromQueue(qid)
+                        writeHttpResponse(out, 200, "application/json; charset=utf-8", buildStateJson())
+                    }
+                    "/api/clear" -> {
+                        clearQueue()
+                        writeHttpResponse(out, 200, "application/json; charset=utf-8", buildStateJson())
+                    }
+                    "/api/toggle" -> {
+                        togglePlayback()
+                        writeHttpResponse(out, 200, "application/json; charset=utf-8", buildStateJson())
+                    }
+                    "/api/unmute" -> {
+                        unmutePlayback()
+                        writeHttpResponse(out, 200, "application/json; charset=utf-8", buildStateJson())
+                    }
+                    "/api/replay" -> {
+                        replayCurrentSong()
+                        writeHttpResponse(out, 200, "application/json; charset=utf-8", buildStateJson())
+                    }
+                    "/api/next" -> {
+                        playNextFromQueue()
+                        writeHttpResponse(out, 200, "application/json; charset=utf-8", buildStateJson())
+                    }
+                    "/api/viewmode" -> {
+                        val mode = StageViewMode.fromWire(queryParams["mode"])
+                        setStageViewMode(mode, showToast = false)
+                        writeHttpResponse(out, 200, "application/json; charset=utf-8", buildStateJson())
+                    }
+                    "/api/rotate" -> {
+                        runOnUiThread { toggleOrientationMode() }
+                        writeHttpResponse(out, 200, "application/json; charset=utf-8", buildStateJson())
+                    }
+                    else -> writeHttpResponse(out, 404, "text/plain; charset=utf-8", "Not Found")
                 }
-                "/api/prioritize" -> {
-                    val qid = queryParams["id"].orEmpty()
-                    if (qid.isNotBlank()) moveQueueItemToTop(qid)
-                    writeHttpResponse(out, 200, "application/json; charset=utf-8", buildStateJson())
-                }
-                "/api/remove" -> {
-                    val qid = queryParams["id"].orEmpty()
-                    if (qid.isNotBlank()) removeFromQueue(qid)
-                    writeHttpResponse(out, 200, "application/json; charset=utf-8", buildStateJson())
-                }
-                "/api/toggle" -> {
-                    togglePlayback()
-                    writeHttpResponse(out, 200, "application/json; charset=utf-8", buildStateJson())
-                }
-                "/api/replay" -> {
-                    replayCurrentSong()
-                    writeHttpResponse(out, 200, "application/json; charset=utf-8", buildStateJson())
-                }
-                "/api/next" -> {
-                    playNextFromQueue()
-                    writeHttpResponse(out, 200, "application/json; charset=utf-8", buildStateJson())
-                }
-                else -> writeHttpResponse(out, 404, "text/plain; charset=utf-8", "Not Found")
+            } catch (_: Exception) {
+                // Ignore closed client sockets
             }
         }
     }
@@ -2234,9 +2919,9 @@ class MainActivity : AppCompatActivity() {
         for (pair in query.split("&")) {
             val idx = pair.indexOf('=')
             if (idx > 0) {
-                val k = URLDecoder.decode(pair.substring(0, idx), "UTF-8")
-                val v = URLDecoder.decode(pair.substring(idx + 1), "UTF-8")
-                map[k] = v
+                val k = runCatching { URLDecoder.decode(pair.substring(0, idx), "UTF-8") }.getOrDefault("")
+                val v = runCatching { URLDecoder.decode(pair.substring(idx + 1), "UTF-8") }.getOrDefault("")
+                if (k.isNotEmpty()) map[k] = v
             }
         }
         return map
@@ -2249,24 +2934,35 @@ class MainActivity : AppCompatActivity() {
             obj.put("author", authorName)
             obj.put("currentSong", currentSong?.toJson() ?: JSONObject.NULL)
             obj.put("isPlaying", isPlaying)
-            val arr = JSONArray()
-            for (item in queue) {
-                arr.put(item.toJson())
-            }
-            obj.put("queue", arr)
+            obj.put("stageViewMode", stageViewMode.wireName)
+            obj.put("isLandscape", isCurrentlyLandscape())
+            val qArr = JSONArray()
+            for (item in queue) qArr.put(item.toJson())
+            obj.put("queue", qArr)
+            val fArr = JSONArray()
+            for (item in favorites) fArr.put(item.toJson())
+            obj.put("favorites", fArr)
         }
         return obj.toString()
     }
 
     private fun writeHttpResponse(out: OutputStream, status: Int, contentType: String, body: String) {
         val bytes = body.toByteArray(StandardCharsets.UTF_8)
-        val header = "HTTP/1.1 $status OK\r\n" +
+        val statusText = when (status) {
+            204 -> "No Content"
+            404 -> "Not Found"
+            else -> "OK"
+        }
+        val header = "HTTP/1.1 $status $statusText\r\n" +
             "Content-Type: $contentType\r\n" +
             "Content-Length: ${bytes.size}\r\n" +
+            "Cache-Control: no-store\r\n" +
             "Access-Control-Allow-Origin: *\r\n" +
+            "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n" +
+            "Access-Control-Allow-Headers: Content-Type\r\n" +
             "Connection: close\r\n\r\n"
         out.write(header.toByteArray(StandardCharsets.UTF_8))
-        out.write(bytes)
+        if (bytes.isNotEmpty()) out.write(bytes)
         out.flush()
     }
 
@@ -2277,113 +2973,274 @@ class MainActivity : AppCompatActivity() {
             <html lang="vi">
             <head>
               <meta charset="utf-8">
-              <meta name="viewport" content="width=device-width, initial-scale=1.0">
+              <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0">
               <title>Karaoke YouTube Remote v$APP_VERSION</title>
               <style>
-                body { margin:0; font-family:system-ui,sans-serif; background:#0B0D12; color:#F4F5F7; padding:14px; }
+                * { box-sizing:border-box; }
+                body { margin:0; font-family:system-ui,-apple-system,sans-serif; background:#0B0D12; color:#F4F5F7; padding:12px; }
                 h2 { margin:0; font-size:18px; color:#F59E0B; }
-                .sub { font-size:12px; color:#9CA3AF; margin:2px 0 12px; }
-                .card { background:#13161E; border:1px solid #242A38; border-radius:12px; padding:12px; margin-bottom:12px; }
-                .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+                .sub { font-size:12px; color:#9CA3AF; margin:2px 0 10px; }
+                .card { background:#13161E; border:1px solid #242A38; border-radius:12px; padding:12px; margin-bottom:10px; }
+                .row { display:flex; gap:6px; align-items:center; flex-wrap:wrap; }
                 .song-head { display:flex; gap:10px; align-items:center; margin-bottom:8px; }
                 .thumb { width:96px; height:54px; border-radius:8px; object-fit:cover; background:#1B202C; flex-shrink:0; }
-                input { flex:1; min-width:160px; height:42px; border-radius:10px; border:1px solid #2C3345; background:#0B0D12; color:#fff; padding:0 12px; font-size:14px; }
-                button { height:38px; border:none; border-radius:9px; padding:0 12px; font-weight:600; cursor:pointer; background:#1F2535; color:#F4F5F7; font-size:13px; }
+                input { flex:1; min-width:150px; height:42px; border-radius:10px; border:1px solid #2C3345; background:#0B0D12; color:#fff; padding:0 12px; font-size:14px; }
+                button { height:36px; border:none; border-radius:9px; padding:0 11px; font-weight:600; cursor:pointer; background:#1F2535; color:#F4F5F7; font-size:12.5px; }
                 button.primary { background:#F59E0B; color:#0B0D12; }
+                button.green { background:#1A2E25; color:#6EE7B7; }
+                button.blue { background:#1B2845; color:#93C5FD; }
                 button.danger { background:#3B1724; color:#FDA4AF; }
+                button.active { outline:2px solid #F59E0B; }
+                .tabs { display:flex; gap:6px; margin-bottom:10px; }
+                .tabs button { flex:1; height:38px; }
                 .item { border-top:1px solid #1E2433; padding:10px 0; }
                 .item:first-child { border-top:none; }
                 .title { font-size:14px; font-weight:600; margin-bottom:3px; line-height:1.3; }
                 .meta { font-size:12px; color:#9CA3AF; }
+                .toast { position:fixed; bottom:16px; left:50%; transform:translateX(-50%); background:#F59E0B; color:#0B0D12; padding:8px 14px; border-radius:10px; font-weight:700; font-size:13px; display:none; z-index:99; }
               </style>
             </head>
             <body>
               <h2>Karaoke YouTube Remote</h2>
-              <div class="sub">Phiên bản $APP_VERSION · Tác giả: $safeAuthor</div>
+              <div class="sub">Phiên bản $APP_VERSION · Tác giả: $safeAuthor · Đồng bộ Android Box</div>
+
               <div class="card">
-                <div id="nowTitle" class="title">Chưa phát bài hát</div>
-                <div class="row" style="margin-top:8px;">
-                  <button class="primary" onclick="cmd('/api/toggle')">Phát / Dừng</button>
-                  <button onclick="cmd('/api/replay')">Hát lại</button>
-                  <button onclick="cmd('/api/next')">Qua bài</button>
+                <div class="song-head" style="margin-bottom:6px;">
+                  <img id="nowThumb" class="thumb" style="display:none;" alt="" />
+                  <div>
+                    <div id="nowTitle" class="title">Chưa phát bài hát</div>
+                    <div id="nowMeta" class="meta">Sẵn sàng điều khiển TV / Android Box</div>
+                  </div>
+                </div>
+                <div class="row" style="margin-top:6px;">
+                  <button id="playBtn" class="primary" onclick="cmd('/api/toggle')">Phát / Dừng</button>
+                  <button onclick="cmd('/api/unmute', 'Đã bật tiếng')">Bật tiếng</button>
+                  <button onclick="cmd('/api/replay', 'Đang hát lại')">Hát lại</button>
+                  <button onclick="cmd('/api/next', 'Đã qua bài')">Qua bài</button>
+                </div>
+                <div class="row" style="margin-top:6px;">
+                  <button id="vmExpand" class="blue" onclick="cmd('/api/viewmode?mode=expanded', 'Phóng to TV')">Phóng to TV</button>
+                  <button id="vmMini" class="green" onclick="cmd('/api/viewmode?mode=minimized', 'Thu nhỏ video tìm bài')">Thu nhỏ tìm bài</button>
+                  <button id="vmNormal" onclick="cmd('/api/viewmode?mode=normal', 'Chia đôi mặc định')">Chia đôi</button>
+                  <button onclick="cmd('/api/rotate', 'Đã đổi hướng xoay')">Xoay màn hình</button>
                 </div>
               </div>
-              <div class="card">
+
+              <div class="tabs">
+                <button id="tSearch" class="primary" onclick="setTab('search')">Tìm kiếm</button>
+                <button id="tQueue" onclick="setTab('queue')">Hàng chờ (<span id="qCount">0</span>)</button>
+                <button id="tFav" onclick="setTab('fav')">Yêu thích (<span id="fCount">0</span>)</button>
+              </div>
+
+              <div id="paneSearch" class="card">
                 <div class="row">
                   <input id="q" placeholder="Nhập tên bài hát hoặc dán link YouTube..." />
                   <button class="primary" onclick="doSearch()">Tìm</button>
                 </div>
                 <div id="results" style="margin-top:10px;"></div>
               </div>
-              <div class="card">
-                <div class="title">Hàng chờ (<span id="qCount">0</span>)</div>
+
+              <div id="paneQueue" class="card" style="display:none;">
+                <div class="row" style="justify-content:space-between; margin-bottom:6px;">
+                  <div class="title" style="margin:0;">Danh sách hàng chờ</div>
+                  <button class="danger" onclick="cmd('/api/clear', 'Đã xóa hàng chờ')">Xóa hết</button>
+                </div>
                 <div id="queueList"></div>
               </div>
+
+              <div id="paneFav" class="card" style="display:none;">
+                <div class="title">Bài hát yêu thích</div>
+                <div id="favList"></div>
+              </div>
+
+              <div id="toast" class="toast"></div>
+
               <script>
-                async function refreshState() {
-                  const r = await fetch('/api/state');
-                  const d = await r.json();
-                  document.getElementById('nowTitle').textContent = d.currentSong ? ('Đang phát: ' + d.currentSong.title) : 'Chưa phát bài hát';
-                  document.getElementById('qCount').textContent = d.queue.length;
-                  const ql = document.getElementById('queueList');
+                var currentTab = 'search';
+                var lastState = { queue: [], favorites: [] };
+
+                function showToast(msg) {
+                  if (!msg) return;
+                  var el = document.getElementById('toast');
+                  el.textContent = msg;
+                  el.style.display = 'block';
+                  clearTimeout(window.__tTimer);
+                  window.__tTimer = setTimeout(function() { el.style.display = 'none'; }, 1800);
+                }
+
+                function setTab(t) {
+                  currentTab = t;
+                  document.getElementById('paneSearch').style.display = t === 'search' ? 'block' : 'none';
+                  document.getElementById('paneQueue').style.display = t === 'queue' ? 'block' : 'none';
+                  document.getElementById('paneFav').style.display = t === 'fav' ? 'block' : 'none';
+                  document.getElementById('tSearch').className = t === 'search' ? 'primary' : '';
+                  document.getElementById('tQueue').className = t === 'queue' ? 'primary' : '';
+                  document.getElementById('tFav').className = t === 'fav' ? 'primary' : '';
+                }
+
+                function isFavId(vid) {
+                  var favs = lastState.favorites || [];
+                  for (var i = 0; i < favs.length; i++) {
+                    if (favs[i].videoId === vid) return true;
+                  }
+                  return false;
+                }
+
+                function renderSongCard(container, s, isQueue, idx) {
+                  var div = document.createElement('div');
+                  div.className = 'item';
+                  var imgSrc = 'https://i.ytimg.com/vi/' + encodeURIComponent(s.videoId) + '/mqdefault.jpg';
+                  var prefix = isQueue ? ((idx + 1) + '. ') : '';
+                  var meta = esc(s.channel) + (s.duration ? ' · ' + esc(s.duration) : '') + (isQueue && s.isPriority ? ' · Ưu tiên' : '');
+                  div.innerHTML = '<div class="song-head"><img class="thumb" src="' + imgSrc + '" alt="" /><div>' +
+                    '<div class="title">' + prefix + esc(s.title) + '</div>' +
+                    '<div class="meta">' + meta + '</div></div></div>';
+                  var row = document.createElement('div');
+                  row.className = 'row';
+                  if (isQueue) {
+                    var bPlay = document.createElement('button');
+                    bPlay.className = 'primary';
+                    bPlay.textContent = 'Hát ngay';
+                    bPlay.onclick = function() { playNow(s); };
+                    row.appendChild(bPlay);
+                    if (idx > 0) {
+                      var bTop = document.createElement('button');
+                      bTop.textContent = 'Đẩy lên đầu';
+                      bTop.onclick = function() { cmd('/api/prioritize?id=' + encodeURIComponent(s.queueId), 'Đã đẩy lên đầu'); };
+                      row.appendChild(bTop);
+                    }
+                    var bDel = document.createElement('button');
+                    bDel.className = 'danger';
+                    bDel.textContent = 'Xóa';
+                    bDel.onclick = function() { cmd('/api/remove?id=' + encodeURIComponent(s.queueId), 'Đã xóa khỏi hàng chờ'); };
+                    row.appendChild(bDel);
+                  } else {
+                    var bNow = document.createElement('button');
+                    bNow.className = 'primary';
+                    bNow.textContent = 'Hát ngay';
+                    bNow.onclick = function() { playNow(s); };
+                    var bPrio = document.createElement('button');
+                    bPrio.textContent = 'Ưu tiên';
+                    bPrio.onclick = function() { addSong(s, true); };
+                    var bAdd = document.createElement('button');
+                    bAdd.textContent = '+ Chờ';
+                    bAdd.onclick = function() { addSong(s, false); };
+                    var bFav = document.createElement('button');
+                    bFav.className = isFavId(s.videoId) ? 'danger' : '';
+                    bFav.textContent = isFavId(s.videoId) ? 'Đã thích' : 'Thích';
+                    bFav.onclick = function() { toggleFav(s); };
+                    row.appendChild(bNow);
+                    row.appendChild(bPrio);
+                    row.appendChild(bAdd);
+                    row.appendChild(bFav);
+                  }
+                  div.appendChild(row);
+                  container.appendChild(div);
+                }
+
+                function applyState(d) {
+                  lastState = d;
+                  var nt = document.getElementById('nowThumb');
+                  if (d.currentSong) {
+                    nt.src = 'https://i.ytimg.com/vi/' + encodeURIComponent(d.currentSong.videoId) + '/mqdefault.jpg';
+                    nt.style.display = 'block';
+                    document.getElementById('nowTitle').textContent = d.currentSong.title;
+                    document.getElementById('nowMeta').textContent = (d.isPlaying ? 'Đang hát · ' : 'Tạm dừng · ') + (d.currentSong.channel || 'YouTube');
+                  } else {
+                    nt.style.display = 'none';
+                    document.getElementById('nowTitle').textContent = 'Chưa phát bài hát';
+                    document.getElementById('nowMeta').textContent = 'Chọn bài hát để phát trên Android Box';
+                  }
+                  document.getElementById('playBtn').textContent = d.isPlaying ? 'Tạm dừng' : 'Phát';
+                  document.getElementById('qCount').textContent = (d.queue || []).length;
+                  document.getElementById('fCount').textContent = (d.favorites || []).length;
+
+                  document.getElementById('vmExpand').className = 'blue' + (d.stageViewMode === 'expanded' ? ' active' : '');
+                  document.getElementById('vmMini').className = 'green' + (d.stageViewMode === 'minimized' ? ' active' : '');
+                  document.getElementById('vmNormal').className = (d.stageViewMode === 'normal' ? 'active' : '');
+
+                  var ql = document.getElementById('queueList');
                   ql.innerHTML = '';
-                  d.queue.forEach((s, idx) => {
-                    const div = document.createElement('div');
-                    div.className = 'item';
-                    const imgSrc = 'https://i.ytimg.com/vi/' + encodeURIComponent(s.videoId) + '/mqdefault.jpg';
-                    div.innerHTML = '<div class="song-head"><img class="thumb" src="' + imgSrc + '" alt="" /><div>' +
-                      '<div class="title">' + (idx + 1) + '. ' + esc(s.title) + '</div>' +
-                      '<div class="meta">' + esc(s.channel) + (s.isPriority ? ' · Ưu tiên' : '') + '</div></div></div>' +
-                      '<div class="row"><button onclick="cmd(\'/api/prioritize?id=' + encodeURIComponent(s.queueId) + '\')">Đẩy lên đầu</button>' +
-                      '<button class="danger" onclick="cmd(\'/api/remove?id=' + encodeURIComponent(s.queueId) + '\')">Xóa</button></div>';
-                    ql.appendChild(div);
-                  });
+                  if (!d.queue || !d.queue.length) {
+                    ql.innerHTML = '<div class="meta">Hàng chờ đang trống.</div>';
+                  } else {
+                    for (var i = 0; i < d.queue.length; i++) renderSongCard(ql, d.queue[i], true, i);
+                  }
+
+                  var fl = document.getElementById('favList');
+                  fl.innerHTML = '';
+                  if (!d.favorites || !d.favorites.length) {
+                    fl.innerHTML = '<div class="meta">Chưa có bài hát yêu thích nào.</div>';
+                  } else {
+                    for (var j = 0; j < d.favorites.length; j++) renderSongCard(fl, d.favorites[j], false, j);
+                  }
                 }
-                async function doSearch() {
-                  const q = document.getElementById('q').value.trim();
+
+                function refreshState() {
+                  fetch('/api/state', { cache: 'no-store' })
+                    .then(function(r) { return r.json(); })
+                    .then(applyState)
+                    .catch(function() {});
+                }
+
+                function doSearch() {
+                  var q = document.getElementById('q').value.trim();
                   if (!q) return;
-                  const box = document.getElementById('results');
+                  var box = document.getElementById('results');
                   box.textContent = 'Đang tìm kiếm...';
-                  const r = await fetch('/api/search?q=' + encodeURIComponent(q));
-                  const d = await r.json();
-                  box.innerHTML = '';
-                  if (!d.results.length) { box.textContent = 'Không tìm thấy bài phù hợp.'; return; }
-                  d.results.forEach(s => {
-                    const div = document.createElement('div');
-                    div.className = 'item';
-                    const imgSrc = 'https://i.ytimg.com/vi/' + encodeURIComponent(s.videoId) + '/mqdefault.jpg';
-                    div.innerHTML = '<div class="song-head"><img class="thumb" src="' + imgSrc + '" alt="" /><div>' +
-                      '<div class="title">' + esc(s.title) + '</div><div class="meta">' + esc(s.channel) + (s.duration ? ' · ' + esc(s.duration) : '') + '</div></div></div>';
-                    const b1 = document.createElement('button');
-                    b1.className = 'primary';
-                    b1.textContent = 'Ưu tiên';
-                    b1.onclick = () => addSong(s, true);
-                    const b2 = document.createElement('button');
-                    b2.textContent = '+ Hàng chờ';
-                    b2.onclick = () => addSong(s, false);
-                    const b3 = document.createElement('button');
-                    b3.textContent = 'Hát ngay';
-                    b3.onclick = () => playNow(s);
-                    const row = document.createElement('div');
-                    row.className = 'row';
-                    row.append(b1, b2, b3);
-                    div.appendChild(row);
-                    box.appendChild(div);
-                  });
+                  fetch('/api/search?q=' + encodeURIComponent(q), { cache: 'no-store' })
+                    .then(function(r) { return r.json(); })
+                    .then(function(d) {
+                      box.innerHTML = '';
+                      if (!d.results || !d.results.length) {
+                        box.textContent = 'Không tìm thấy bài phù hợp.';
+                        return;
+                      }
+                      for (var i = 0; i < d.results.length; i++) {
+                        renderSongCard(box, d.results[i], false, i);
+                      }
+                    })
+                    .catch(function() {
+                      box.textContent = 'Lỗi kết nối đến Android Box. Hãy thử lại.';
+                    });
                 }
-                async function addSong(song, priority) {
-                  await fetch('/api/add', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(Object.assign({}, song, { isPriority: priority })) });
-                  refreshState();
+
+                function addSong(song, priority) {
+                  var body = Object.assign({}, song, { isPriority: priority });
+                  fetch('/api/add', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(body) })
+                    .then(function(r) { return r.json(); })
+                    .then(function(d) { applyState(d); showToast(priority ? 'Đã thêm ưu tiên' : 'Đã thêm hàng chờ'); });
                 }
-                async function playNow(song) {
-                  await fetch('/api/play', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(song) });
-                  refreshState();
+
+                function playNow(song) {
+                  fetch('/api/play', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(song) })
+                    .then(function(r) { return r.json(); })
+                    .then(function(d) { applyState(d); showToast('Đang phát trên TV'); });
                 }
-                async function cmd(url) { await fetch(url); refreshState(); }
-                function esc(t) { const d = document.createElement('div'); d.textContent = t || ''; return d.innerHTML; }
-                document.getElementById('q').addEventListener('keydown', e => { if (e.key === 'Enter') doSearch(); });
+
+                function toggleFav(song) {
+                  fetch('/api/favorite', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(song) })
+                    .then(function(r) { return r.json(); })
+                    .then(function(d) { applyState(d); showToast('Đã cập nhật Yêu thích'); });
+                }
+
+                function cmd(url, toastText) {
+                  fetch(url, { cache: 'no-store' })
+                    .then(function(r) { return r.json(); })
+                    .then(function(d) { applyState(d); showToast(toastText); });
+                }
+
+                function esc(t) {
+                  var d = document.createElement('div');
+                  d.textContent = t || '';
+                  return d.innerHTML;
+                }
+
+                document.getElementById('q').addEventListener('keydown', function(e) {
+                  if (e.key === 'Enter') doSearch();
+                });
                 refreshState();
-                setInterval(refreshState, 3000);
+                setInterval(refreshState, 1800);
               </script>
             </body>
             </html>

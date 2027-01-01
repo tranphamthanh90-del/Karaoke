@@ -9,10 +9,10 @@ android {
 
     defaultConfig {
         applicationId = "com.example.karaokeyoutube"
-        minSdk = 26
+        minSdk = 21
         targetSdk = 34
-        versionCode = 4
-        versionName = "2.0.0"
+        versionCode = 5
+        versionName = "2.1.0"
     }
 
     signingConfigs {
@@ -53,4 +53,5 @@ dependencies {
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("androidx.activity:activity-ktx:1.9.1")
+    implementation("com.google.zxing:core:3.5.3")
 }
