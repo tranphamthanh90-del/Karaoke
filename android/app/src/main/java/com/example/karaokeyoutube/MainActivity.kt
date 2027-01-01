@@ -751,7 +751,7 @@ class MainActivity : AppCompatActivity() {
                     // Android Phone Portrait: Sleek top horizontal Mini-Player bar + 82% Search List below
                     bodyContainer.orientation = LinearLayout.VERTICAL
                     stagePane.orientation = LinearLayout.HORIZONTAL
-                    stagePane.gravity = Gravity.CENTER_VERTICAL
+                    stagePane.setGravity(Gravity.CENTER_VERTICAL)
                     stagePane.setPadding(dp(8), dp(6), dp(8), dp(6))
                     stagePane.layoutParams = LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT,
@@ -1326,7 +1326,7 @@ class MainActivity : AppCompatActivity() {
                 }
             }
             setOnKeyListener { _, keyCode, event ->
-                if (event.action == KeyEvent.ACTION_DOWN &&
+                if (event != null && event.action == KeyEvent.ACTION_DOWN &&
                     (keyCode == KeyEvent.KEYCODE_ENTER || keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER)
                 ) {
                     performSearch(text.toString())
@@ -1394,7 +1394,7 @@ class MainActivity : AppCompatActivity() {
         songAdapter = SongListAdapter()
         songListView = ListView(this).apply {
             adapter = songAdapter
-            itemsCanFocus = true
+            setItemsCanFocus(true)
             descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
             divider = GradientDrawable().apply {
                 setColor(Color.parseColor("#1D2230"))
@@ -2010,10 +2010,10 @@ class MainActivity : AppCompatActivity() {
         // Scrollable Body
         val maxBodyHeight = (resources.displayMetrics.heightPixels * 0.62f).toInt().coerceAtLeast(dp(240))
         val scroll = ScrollView(this).apply {
-            isFadeScrollbars = false
-            layoutParams = LinearLayout.LayoutParams(
+            isScrollbarFadingEnabled = false
+            layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
+                ViewGroup.LayoutParams.MATCH_PARENT
             )
         }
         val container = LinearLayout(this).apply {
