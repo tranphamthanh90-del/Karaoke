@@ -87,13 +87,14 @@ import java.util.regex.Pattern
 class MainActivity : AppCompatActivity() {
 
     companion object {
-        private const val APP_VERSION = "2.1"
+        private const val APP_VERSION = "2.2"
         private const val DEFAULT_AUTHOR = "Trần Phạm Thành"
 
         private const val PREFS_NAME = "karaoke_youtube_prefs"
         private const val PREF_FAV_KEY = "favorites_json"
         private const val PREF_AUTHOR_KEY = "app_author_name"
         private const val PREF_PLAYER_MODE = "player_mode"
+        private const val PREF_VIDEO_QUALITY = "video_quality"
         private const val PREF_ORIENTATION_MODE = "orientation_mode"
         private const val PREF_AUTO_KARAOKE = "auto_karaoke_suffix"
         private const val PREF_AUTO_NEXT = "auto_next_song"
@@ -103,6 +104,11 @@ class MainActivity : AppCompatActivity() {
 
         private const val PLAYER_MODE_DIRECT = "direct"
         private const val PLAYER_MODE_IFRAME = "iframe"
+
+        private const val QUALITY_720P = "hd720"
+        private const val QUALITY_480P = "large"
+        private const val QUALITY_1080P = "hd1080"
+        private const val QUALITY_AUTO = "auto"
 
         private const val ORIENTATION_AUTO = "auto"
         private const val ORIENTATION_LANDSCAPE = "landscape"
@@ -498,6 +504,7 @@ class MainActivity : AppCompatActivity() {
     // --- App Settings State ---
     private var authorName: String = DEFAULT_AUTHOR
     private var playerMode: String = PLAYER_MODE_DIRECT
+    private var videoQuality: String = QUALITY_720P
     private var orientationMode: String = ORIENTATION_AUTO
     private var autoKaraokeSuffix: Boolean = true
     private var autoNextSong: Boolean = true
@@ -517,6 +524,7 @@ class MainActivity : AppCompatActivity() {
     private var activeVideoLoadedInDirectMode = false
     private var iframeHtmlLoaded = false
     private var lastAutoEndedQueueId: String? = null
+    private var lastInjectedVideoKey: String = ""
 
     private val queue = mutableListOf<KaraokeSong>()
     private val searchResults = mutableListOf<KaraokeSong>()
@@ -843,6 +851,7 @@ class MainActivity : AppCompatActivity() {
         authorName = prefs.getString(PREF_AUTHOR_KEY, DEFAULT_AUTHOR)?.trim()
             .orEmpty().ifEmpty { DEFAULT_AUTHOR }
         playerMode = prefs.getString(PREF_PLAYER_MODE, PLAYER_MODE_DIRECT) ?: PLAYER_MODE_DIRECT
+        videoQuality = prefs.getString(PREF_VIDEO_QUALITY, QUALITY_720P) ?: QUALITY_720P
         val defaultOrientation = if (isTelevisionDevice()) ORIENTATION_LANDSCAPE else ORIENTATION_AUTO
         orientationMode = prefs.getString(PREF_ORIENTATION_MODE, defaultOrientation) ?: defaultOrientation
         autoKaraokeSuffix = prefs.getBoolean(PREF_AUTO_KARAOKE, true)
@@ -857,6 +866,7 @@ class MainActivity : AppCompatActivity() {
             .edit()
             .putString(PREF_AUTHOR_KEY, authorName)
             .putString(PREF_PLAYER_MODE, playerMode)
+            .putString(PREF_VIDEO_QUALITY, videoQuality)
             .putString(PREF_ORIENTATION_MODE, orientationMode)
             .putBoolean(PREF_AUTO_KARAOKE, autoKaraokeSuffix)
             .putBoolean(PREF_AUTO_NEXT, autoNextSong)
@@ -1048,7 +1058,10 @@ class MainActivity : AppCompatActivity() {
         playerWebView = WebView(this).apply {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, playerHeight)
             setBackgroundColor(Color.BLACK)
-            setLayerType(View.LAYER_TYPE_HARDWARE, null)
+            // Keep default native hardware compositing (avoid redundant full-screen offscreen FBO on Android Box GPUs)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                runCatching { setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false) }
+            }
             isVerticalScrollBarEnabled = false
             isHorizontalScrollBarEnabled = false
             settings.javaScriptEnabled = true
@@ -1082,18 +1095,12 @@ class MainActivity : AppCompatActivity() {
 
                 override fun onPageFinished(view: WebView?, url: String?) {
                     super.onPageFinished(view, url)
-                    if (url != null && url.contains("youtube.com/watch")) {
-                        val activeQueueId = synchronized(stateLock) { currentSong?.queueId.orEmpty() }
-                        injectDirectYouTubeController(activeQueueId)
-                    }
+                    maybeInjectDirectController(url)
                 }
 
                 override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
                     super.doUpdateVisitedHistory(view, url, isReload)
-                    if (url != null && url.contains("youtube.com/watch")) {
-                        val activeQueueId = synchronized(stateLock) { currentSong?.queueId.orEmpty() }
-                        injectDirectYouTubeController(activeQueueId)
-                    }
+                    maybeInjectDirectController(url)
                 }
             }
             webChromeClient = object : WebChromeClient() {
@@ -1661,10 +1668,21 @@ class MainActivity : AppCompatActivity() {
         upEvent.recycle()
     }
 
+    private fun maybeInjectDirectController(url: String?) {
+        if (url == null || !url.contains("youtube.com/watch")) return
+        val curSong = synchronized(stateLock) { currentSong }
+        val activeQueueId = curSong?.queueId.orEmpty()
+        val videoKey = "${curSong?.videoId.orEmpty()}|$activeQueueId"
+        if (videoKey == lastInjectedVideoKey) return
+        lastInjectedVideoKey = videoKey
+        injectDirectYouTubeController(activeQueueId)
+    }
+
     private fun loadVideoIntoPlayer(videoId: String, forceDirect: Boolean) {
         val safeId = videoId.replace(Regex("[^A-Za-z0-9_-]"), "")
         if (safeId.isBlank()) return
 
+        lastInjectedVideoKey = ""
         val useDirect = forceDirect || playerMode == PLAYER_MODE_DIRECT
         if (useDirect) {
             activeVideoLoadedInDirectMode = true
@@ -1683,8 +1701,9 @@ class MainActivity : AppCompatActivity() {
                     null
                 )
             } else {
+                val safeQid = synchronized(stateLock) { currentSong?.queueId.orEmpty().replace("'", "") }
                 playerWebView.evaluateJavascript(
-                    "if (window.loadKaraokeVideo) window.loadKaraokeVideo('$safeId');",
+                    "if (window.loadKaraokeVideo) window.loadKaraokeVideo('$safeId', '$safeQid', '$videoQuality');",
                     null
                 )
             }
@@ -1692,31 +1711,41 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * Pure ES5-safe controller injected into m.youtube.com so even older Android Box WebViews work smoothly.
+     * Pure ES5-safe controller injected ONCE per song into m.youtube.com.
+     * Prevents Android Box mid-song buffering/stutter loops by:
+     * 1) Avoiding repeated scrollTo / CSS re-injection loops that starve MediaSource decoding.
+     * 2) Enforcing stable video quality (default 720p HD on Android Box) so decoder never chokes on 1080p60/4K.
+     * 3) Detecting buffer-ahead decode stalls (spinner while white bar is ahead) and gently recovering + stepping down quality.
      */
     private fun injectDirectYouTubeController(queueId: String) {
         val safeQid = queueId.replace("'", "")
+        val safeQuality = videoQuality.replace("'", "")
         val script = """
             (function() {
               try {
-                var oldStyle = document.getElementById('karaoke-stage-css');
-                if (oldStyle && oldStyle.parentNode) oldStyle.parentNode.removeChild(oldStyle);
-                var st = document.createElement('style');
-                st.id = 'karaoke-stage-css';
-                st.textContent =
-                  'html, body { margin:0 !important; padding:0 !important; background:#000 !important; overflow:hidden !important; } ' +
-                  'ytm-mobile-topbar-renderer, .mobile-topbar-header, #header-bar, ytm-app-header, ' +
-                  'ytm-pivot-bar-renderer, ytm-open-app-button-renderer, ytm-mealbar-promo-renderer, ' +
-                  'ytm-promoted-sparkles-web-renderer, ytm-watch-metadata, .watch-below-the-player, ' +
-                  'ytm-item-section-renderer, ytm-engagement-panel-section-list-renderer, .ytm-autonav-bar { display:none !important; } ' +
-                  '#app, .page-container, ytm-watch { margin-top:0 !important; padding-top:0 !important; top:0 !important; } ' +
-                  '#player-container-id { top:0 !important; margin-top:0 !important; padding-top:0 !important; }';
-                document.head.appendChild(st);
-                window.scrollTo(0, 0);
+                if (!document.getElementById('karaoke-stage-css')) {
+                  var st = document.createElement('style');
+                  st.id = 'karaoke-stage-css';
+                  st.textContent =
+                    'html, body { margin:0 !important; padding:0 !important; background:#000 !important; overflow:hidden !important; } ' +
+                    'ytm-mobile-topbar-renderer, .mobile-topbar-header, #header-bar, ytm-app-header, ' +
+                    'ytm-pivot-bar-renderer, ytm-open-app-button-renderer, ytm-mealbar-promo-renderer, ' +
+                    'ytm-promoted-sparkles-web-renderer, ytm-watch-metadata, .watch-below-the-player, ' +
+                    'ytm-item-section-renderer, ytm-engagement-panel-section-list-renderer, .ytm-autonav-bar { display:none !important; } ' +
+                    '#app, .page-container, ytm-watch { margin-top:0 !important; padding-top:0 !important; top:0 !important; } ' +
+                    '#player-container-id { top:0 !important; margin-top:0 !important; padding-top:0 !important; }';
+                  document.head.appendChild(st);
+                  window.scrollTo(0, 0);
+                }
 
                 window.__karaokeQid = '$safeQid';
                 window.__karaokeEndedSent = false;
                 window.__karaokeUnmuteTaps = 0;
+                window.__karaokeQuality = '$safeQuality';
+                window.__karaokeQualityApplied = false;
+                window.__karaokeLastTime = -1;
+                window.__karaokeStallTicks = 0;
+                window.__karaokeRecoveries = 0;
 
                 function safePlay(v) {
                   try {
@@ -1726,6 +1755,36 @@ class MainActivity : AppCompatActivity() {
                     }
                   } catch (e) {}
                 }
+
+                function applyQualityCap(targetQ) {
+                  if (!targetQ || targetQ === 'auto') return;
+                  try {
+                    var mp = document.getElementById('movie_player');
+                    if (!mp) return;
+                    if (typeof mp.setPlaybackQualityRange === 'function') {
+                      mp.setPlaybackQualityRange('medium', targetQ);
+                    }
+                    if (typeof mp.setPlaybackQuality === 'function') {
+                      mp.setPlaybackQuality(targetQ);
+                    }
+                    window.__karaokeQualityApplied = true;
+                  } catch (e) {}
+                }
+
+                function stepDownQuality() {
+                  var order = ['hd1080', 'hd720', 'large', 'medium'];
+                  var cur = window.__karaokeQuality || 'hd720';
+                  var idx = order.indexOf(cur);
+                  var nextQ = (idx >= 0 && idx < order.length - 1) ? order[idx + 1] : 'large';
+                  window.__karaokeQuality = nextQ;
+                  applyQualityCap(nextQ);
+                }
+
+                window.setKaraokeQuality = function(q) {
+                  window.__karaokeQuality = q || 'hd720';
+                  window.__karaokeQualityApplied = false;
+                  applyQualityCap(window.__karaokeQuality);
+                };
 
                 window.unmuteKaraoke = function(allowTap) {
                   try {
@@ -1771,6 +1830,7 @@ class MainActivity : AppCompatActivity() {
                   v.currentTime = 0;
                   v.muted = false;
                   v.volume = 1.0;
+                  window.__karaokeStallTicks = 0;
                   safePlay(v);
                 };
                 window.stopKaraoke = function() {
@@ -1778,26 +1838,44 @@ class MainActivity : AppCompatActivity() {
                   if (v) v.pause();
                 };
 
+                function getBufferedAhead(v) {
+                  try {
+                    var t = v.currentTime || 0;
+                    var b = v.buffered;
+                    if (!b) return 0;
+                    for (var i = 0; i < b.length; i++) {
+                      if (t >= b.start(i) - 0.5 && t <= b.end(i)) {
+                        return b.end(i) - t;
+                      }
+                    }
+                  } catch (e) {}
+                  return 0;
+                }
+
                 if (window.__karaokeWatcher) clearInterval(window.__karaokeWatcher);
                 var autoPlayAttempts = 0;
                 window.__karaokeWatcher = setInterval(function() {
-                  window.scrollTo(0, 0);
-
                   var skipBtn = document.querySelector('.ytp-skip-ad-button, .ytp-ad-skip-button, .ytp-ad-skip-button-modern');
                   if (skipBtn) { try { skipBtn.click(); } catch(e) {} }
 
-                  var unmuteOverlay = document.querySelector('.ytp-unmute, button.ytp-unmute');
-                  if (unmuteOverlay) {
-                    var rect = unmuteOverlay.getBoundingClientRect();
-                    if (rect.width > 4 && rect.height > 4 && window.__karaokeUnmuteTaps < 3) {
-                      window.__karaokeUnmuteTaps++;
-                      window.unmuteKaraoke(true);
+                  if (window.__karaokeUnmuteTaps < 2) {
+                    var unmuteOverlay = document.querySelector('.ytp-unmute, button.ytp-unmute');
+                    if (unmuteOverlay) {
+                      var rect = unmuteOverlay.getBoundingClientRect();
+                      if (rect.width > 4 && rect.height > 4) {
+                        window.__karaokeUnmuteTaps++;
+                        window.unmuteKaraoke(true);
+                      }
                     }
                   }
 
                   var v = document.querySelector('video');
                   if (!v) return;
                   var isAd = !!document.querySelector('.ad-showing, .ad-interrupting');
+
+                  if (!window.__karaokeQualityApplied && !isAd && v.readyState >= 1) {
+                    applyQualityCap(window.__karaokeQuality);
+                  }
 
                   if (v.muted && !isAd) {
                     v.muted = false;
@@ -1821,13 +1899,39 @@ class MainActivity : AppCompatActivity() {
                     });
                   }
 
-                  if (autoPlayAttempts < 6 && v.paused && !isAd) {
+                  if (autoPlayAttempts < 4 && v.paused && !isAd && v.currentTime < 1) {
                     autoPlayAttempts++;
                     v.muted = false;
                     v.volume = 1.0;
                     safePlay(v);
                   }
-                }, 450);
+
+                  // Smart Stall Auto-Healer: detects spinner frozen while white buffer bar is loaded ahead
+                  if (!v.paused && !v.ended && !isAd && v.duration > 5) {
+                    var curT = v.currentTime || 0;
+                    var ahead = getBufferedAhead(v);
+                    if (window.__karaokeLastTime >= 0 && Math.abs(curT - window.__karaokeLastTime) < 0.08 && ahead >= 1.5) {
+                      window.__karaokeStallTicks++;
+                      if (window.__karaokeStallTicks >= 2) {
+                        window.__karaokeStallTicks = 0;
+                        window.__karaokeRecoveries++;
+                        try {
+                          if (window.__karaokeRecoveries >= 2) {
+                            stepDownQuality();
+                          }
+                          var nextPos = Math.min(curT + 0.2, Math.max(0, v.duration - 1));
+                          v.currentTime = nextPos;
+                          safePlay(v);
+                        } catch (e) {}
+                      }
+                    } else {
+                      window.__karaokeStallTicks = 0;
+                    }
+                    window.__karaokeLastTime = curT;
+                  } else {
+                    window.__karaokeStallTicks = 0;
+                  }
+                }, 1400);
               } catch (err) {}
             })();
         """.trimIndent()
@@ -1836,6 +1940,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun buildYouTubeIframeHtml(initialVideoId: String): String {
         val currentQid = synchronized(stateLock) { currentSong?.queueId.orEmpty().replace("'", "") }
+        val safeQuality = videoQuality.replace("'", "")
         return """
             <!doctype html>
             <html>
@@ -1854,6 +1959,25 @@ class MainActivity : AppCompatActivity() {
                 var player = null;
                 var pendingVideoId = '$initialVideoId';
                 var activeQid = '$currentQid';
+                var preferredQuality = '$safeQuality';
+                var bufferTicks = 0;
+                var iframeRecoveries = 0;
+
+                function applyIframeQuality(q) {
+                  if (!player || !q || q === 'auto') return;
+                  try {
+                    if (player.setPlaybackQualityRange) player.setPlaybackQualityRange('medium', q);
+                    if (player.setPlaybackQuality) player.setPlaybackQuality(q);
+                  } catch (e) {}
+                }
+
+                function stepDownIframeQuality() {
+                  var order = ['hd1080', 'hd720', 'large', 'medium'];
+                  var idx = order.indexOf(preferredQuality);
+                  preferredQuality = (idx >= 0 && idx < order.length - 1) ? order[idx + 1] : 'large';
+                  applyIframeQuality(preferredQuality);
+                }
+
                 function onYouTubeIframeAPIReady() {
                   player = new YT.Player('player', {
                     width: '100%',
@@ -1870,13 +1994,20 @@ class MainActivity : AppCompatActivity() {
                       fs: 1
                     },
                     events: {
-                      onReady: function(e) { e.target.playVideo(); },
+                      onReady: function(e) {
+                        applyIframeQuality(preferredQuality);
+                        e.target.playVideo();
+                      },
                       onStateChange: function(e) {
                         if (e.data === YT.PlayerState.PLAYING) {
+                          bufferTicks = 0;
+                          applyIframeQuality(preferredQuality);
                           AndroidBridge.onStateChanged(true);
                         } else if (e.data === YT.PlayerState.PAUSED) {
+                          bufferTicks = 0;
                           AndroidBridge.onStateChanged(false);
                         } else if (e.data === YT.PlayerState.ENDED) {
+                          bufferTicks = 0;
                           AndroidBridge.onVideoEnded(activeQid);
                         }
                       },
@@ -1885,11 +2016,46 @@ class MainActivity : AppCompatActivity() {
                       }
                     }
                   });
+
+                  // Auto-recover if IFrame stalls in BUFFERING while white buffer bar is loaded ahead
+                  setInterval(function() {
+                    if (!player || !player.getPlayerState) return;
+                    try {
+                      if (player.getPlayerState() === YT.PlayerState.BUFFERING) {
+                        var dur = player.getDuration ? player.getDuration() : 0;
+                        var cur = player.getCurrentTime ? player.getCurrentTime() : 0;
+                        var loaded = player.getVideoLoadedFraction ? player.getVideoLoadedFraction() : 0;
+                        var curFrac = dur > 0 ? (cur / dur) : 0;
+                        if (dur > 5 && loaded > curFrac + 0.025) {
+                          bufferTicks++;
+                          if (bufferTicks >= 2) {
+                            bufferTicks = 0;
+                            iframeRecoveries++;
+                            if (iframeRecoveries >= 2) stepDownIframeQuality();
+                            player.seekTo(Math.min(cur + 0.25, Math.max(0, dur - 1)), true);
+                            player.playVideo();
+                          }
+                        }
+                      } else {
+                        bufferTicks = 0;
+                      }
+                    } catch (e) {}
+                  }, 1500);
                 }
-                window.loadKaraokeVideo = function(vid) {
+
+                window.setKaraokeQuality = function(q) {
+                  preferredQuality = q || 'hd720';
+                  applyIframeQuality(preferredQuality);
+                };
+                window.loadKaraokeVideo = function(vid, qid, q) {
                   pendingVideoId = vid;
+                  if (qid) activeQid = qid;
+                  if (q) preferredQuality = q;
+                  bufferTicks = 0;
+                  iframeRecoveries = 0;
                   if (player && player.loadVideoById) {
                     player.loadVideoById(vid);
+                    applyIframeQuality(preferredQuality);
                   }
                 };
                 window.toggleKaraoke = function() {
@@ -1909,6 +2075,7 @@ class MainActivity : AppCompatActivity() {
                 };
                 window.replayKaraoke = function() {
                   if (!player || !player.seekTo) return;
+                  bufferTicks = 0;
                   player.seekTo(0, true);
                   player.playVideo();
                 };
@@ -1942,10 +2109,14 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun onStateChanged(playing: Boolean) {
+            val changed: Boolean
             synchronized(stateLock) {
+                changed = (isPlaying != playing)
                 isPlaying = playing
             }
-            runOnUiThread { refreshUi() }
+            if (changed) {
+                runOnUiThread { refreshPlaybackUi() }
+            }
         }
 
         @JavascriptInterface
@@ -2097,6 +2268,46 @@ class MainActivity : AppCompatActivity() {
         modeGroup.check(if (playerMode == PLAYER_MODE_IFRAME) rbIframe.id else rbDirect.id)
         container.addView(modeGroup)
 
+        addSectionLabel("Chất lượng video (Chống dừng hình / giật trên Android Box)")
+        val qualityGroup = RadioGroup(this).apply { orientation = RadioGroup.VERTICAL }
+        val rbQ720 = RadioButton(this).apply {
+            id = View.generateViewId()
+            text = "720p HD ổn định (Khuyên dùng cho Android Box / TV)"
+            setTextColor(Color.parseColor("#F4F5F7"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+        }
+        val rbQ480 = RadioButton(this).apply {
+            id = View.generateViewId()
+            text = "480p siêu mượt (Box cấu hình thấp / Mạng chậm)"
+            setTextColor(Color.parseColor("#F4F5F7"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+        }
+        val rbQ1080 = RadioButton(this).apply {
+            id = View.generateViewId()
+            text = "1080p Full HD (Máy mạnh / Mạng cáp quang)"
+            setTextColor(Color.parseColor("#F4F5F7"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+        }
+        val rbQAuto = RadioButton(this).apply {
+            id = View.generateViewId()
+            text = "Tự động theo YouTube"
+            setTextColor(Color.parseColor("#F4F5F7"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+        }
+        qualityGroup.addView(rbQ720)
+        qualityGroup.addView(rbQ480)
+        qualityGroup.addView(rbQ1080)
+        qualityGroup.addView(rbQAuto)
+        qualityGroup.check(
+            when (videoQuality) {
+                QUALITY_480P -> rbQ480.id
+                QUALITY_1080P -> rbQ1080.id
+                QUALITY_AUTO -> rbQAuto.id
+                else -> rbQ720.id
+            }
+        )
+        container.addView(qualityGroup)
+
         addSectionLabel("Tùy chọn hát Karaoke")
         val cbAutoKaraoke = CheckBox(this).apply {
             text = "Tự thêm chữ \"karaoke\" khi tìm kiếm"
@@ -2197,11 +2408,19 @@ class MainActivity : AppCompatActivity() {
                 } else {
                     PLAYER_MODE_DIRECT
                 }
+                val newQuality = when (qualityGroup.checkedRadioButtonId) {
+                    rbQ480.id -> QUALITY_480P
+                    rbQ1080.id -> QUALITY_1080P
+                    rbQAuto.id -> QUALITY_AUTO
+                    else -> QUALITY_720P
+                }
                 val modeChanged = newMode != playerMode
+                val qualityChanged = newQuality != videoQuality
 
                 authorName = newAuthor
                 orientationMode = newOrient
                 playerMode = newMode
+                videoQuality = newQuality
                 autoKaraokeSuffix = cbAutoKaraoke.isChecked
                 autoNextSong = cbAutoNext.isChecked
                 keepScreenOn = cbKeepScreen.isChecked
@@ -2223,6 +2442,11 @@ class MainActivity : AppCompatActivity() {
                     if (!curVid.isNullOrBlank()) {
                         loadVideoIntoPlayer(curVid, forceDirect = false)
                     }
+                } else if (qualityChanged) {
+                    playerWebView.evaluateJavascript(
+                        "if (window.setKaraokeQuality) window.setKaraokeQuality('$videoQuality');",
+                        null
+                    )
                 }
                 Toast.makeText(this@MainActivity, "Đã lưu cài đặt v$APP_VERSION", Toast.LENGTH_SHORT).show()
                 dialog.dismiss()
@@ -2300,6 +2524,36 @@ class MainActivity : AppCompatActivity() {
             .edit()
             .putString(PREF_FAV_KEY, arr.toString())
             .apply()
+    }
+
+    /**
+     * Lightweight UI update called on playback play/pause state events (does NOT rebuild ListView rows).
+     */
+    private fun refreshPlaybackUi() {
+        val cur: KaraokeSong?
+        val playing: Boolean
+        val queueSize: Int
+        val nextTitle: String?
+
+        synchronized(stateLock) {
+            cur = currentSong
+            playing = isPlaying
+            queueSize = queue.size
+            nextTitle = queue.firstOrNull()?.title
+        }
+
+        nowPlayingTitleView.text = cur?.title ?: "Chưa phát bài hát nào"
+        nowPlayingSubView.text = when {
+            cur != null && nextTitle != null -> "${cur.channel} · Tiếp theo: $nextTitle"
+            cur != null -> cur.channel
+            else -> "Chọn bài hát hoặc tìm theo tên / giọng nói / link YouTube"
+        }
+        playPauseBtn.text = if (playing) "Tạm dừng" else "Phát"
+        nextBtn.text = "Qua bài ($queueSize)"
+
+        overlayTitleView.text = cur?.title ?: "Chưa phát bài hát nào"
+        overlayPlayBtn.text = if (playing) "Tạm dừng" else "Phát"
+        overlayNextBtn.text = "Qua bài ($queueSize)"
     }
 
     private fun refreshUi() {
